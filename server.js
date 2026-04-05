@@ -34,6 +34,9 @@ app.use((req, res, next) => {
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+// ✅ ADD IT RIGHT HERE
+app.get('/', (req, res) => res.json({ status: "SchoolCBT Backend is running successfully ✅" }));
+
 // Database
 mongoose.connect(process.env.MONGODB_URI, {
 }).then(() => {
