@@ -1,0 +1,5240 @@
+// ===================================================================
+// *** COMPLETE SERVER.JS ***
+// ===================================================================
+
+// 1. Import Dependencies
+require('dotenv').config();
+const express = require('express');
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const cors = require('cors');
+const path = require('path');
+const axios = require('axios');
+
+// 2. Initialize Express App
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// 3. Middleware
+app.use(cors());
+
+app.use((req, res, next) => {
+    if (process.env.NODE_ENV === 'development') {
+        console.log(`[INCOMING REQUEST] ${req.method} ${req.originalUrl}`);
+    }
+    next();
+});
+
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// Serve Static Frontend Files in Production
+if (process.env.NODE_ENV === 'production') {
+    app.use(express.static(path.join(__dirname, '..', 'fontend', 'build')));
+    app.get(/.*/, (req, res) => {
+        res.sendFile(path.join(__dirname, '..', 'fontend', 'build', 'index.html'));
+    });
+}
+
+// 4. Connect to Database
+mongoose.connect(process.env.MONGODB_URI, {
+}).then(() => {
+    console.log('Connected to MongoDB');
+}).catch(err => {
+    console.error('MongoDB connection error:', err);
+    process.exit(1);
+});
+
+// 5. Define Schemas and Models
+
+const adminSchema = new mongoose.Schema({
+    username: { type: String, required: true, unique: true },
+    password: { type: String, required: true },
+    name: { type: String, required: true }
+});
+
+const teacherSchema = new mongoose.Schema({
+    firstName: { type: String, required: true },
+    lastName: { type: String, required: true },
+    email: { type: String, required: true, unique: true },
+    username: { type: String, required: true, unique: true },
+    password: { type: String, required: true },
+    phone: String,
+    address: String,
+    qualification: String,
+    experience: { type: Number, default: 0 },
+    subjects: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Subject' }]
+});
+
+const subjectSchema = new mongoose.Schema({
+    name: { type: String, required: true },
+    code: { type: String, required: true, unique: true },
+    classLevel: String,
+    description: String
+});
+
+const classSchema = new mongoose.Schema({
+    name: {
+        type: String,
+        required: [true, 'Class name is required'],
+        trim: true,
+        maxlength: [100, 'Class name cannot exceed 100 characters']
+    },
+    level: {
+        type: String,
+        required: [true, 'Class level is required'],
+        trim: true
+    },
+    section: {
+        type: String,
+        required: [true, 'Class section is required'],
+        trim: true,
+        maxlength: [10, 'Section cannot exceed 10 characters']
+    },
+    session: {
+        type: String,
+        required: [true, 'Session is required'],
+        trim: true
+    },
+    teacherId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Teacher',
+        required: [true, 'Teacher is required']
+    },
+    capacity: {
+        type: Number,
+        required: [true, 'Capacity is required'],
+        min: [1, 'Capacity must be at least 1'],
+        max: [200, 'Capacity cannot exceed 200']
+    },
+    subjects: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Subject' }],
+    students: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Student' }],
+    isActive: { type: Boolean, default: true }
+}, {
+    timestamps: true,
+    toJSON: { virtuals: true },
+    toObject: { virtuals: true }
+});
+
+classSchema.index({ name: 1, level: 1, section: 1, session: 1 }, { unique: true });
+classSchema.index({ teacherId: 1 });
+classSchema.index({ isActive: 1 });
+
+classSchema.virtual('studentCount', {
+    ref: 'Student',
+    localField: '_id',
+    foreignField: 'classId',
+    count: true
+});
+
+classSchema.pre('save', async function () {
+    if (this.isNew || this.isModified('name') || this.isModified('level') || this.isModified('section') || this.isModified('session')) {
+        const existingClass = await this.constructor.findOne({
+            _id: { $ne: this._id },
+            name: this.name,
+            level: this.level,
+            section: this.section,
+            session: this.session
+        });
+
+        if (existingClass) {
+            const error = new Error('Class with this name, level, section, and session already exists');
+            throw error;
+        }
+    }
+});
+
+const studentSchema = new mongoose.Schema({
+    firstName: { type: String, required: true },
+    lastName: { type: String, required: true },
+    admissionNumber: { type: String, required: true, unique: true },
+    classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class' },
+    gender: { type: String, enum: ['Male', 'Female', 'Other'] },
+    testResults: [{
+        testId: String,
+        score: Number,
+        totalQuestions: Number,
+        percentage: Number,
+        timeTaken: Number,
+        passed: Boolean,
+        date: { type: Date, default: Date.now }
+    }]
+});
+
+const questionSchema = new mongoose.Schema({
+    classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class', required: true },
+    subjectId: { type: mongoose.Schema.Types.ObjectId, ref: 'Subject', required: true },
+    questionText: { type: String, required: true },
+    options: { type: [String], required: true },
+    correctAnswer: { type: Number, required: true },
+    difficulty: { type: String, enum: ['easy', 'medium', 'hard'], default: 'medium' },
+    explanation: { type: String },
+    teacherId: { type: mongoose.Schema.Types.ObjectId, ref: 'Teacher', required: true },
+    isActive: { type: Boolean, default: true }
+});
+
+const studentSubmissionSchema = new mongoose.Schema({
+    classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class', required: true },
+    subjectId: { type: mongoose.Schema.Types.ObjectId, ref: 'Subject', required: true },
+    questionText: { type: String, required: true },
+    options: { type: [String], required: true },
+    correctAnswer: { type: Number, required: true },
+    explanation: String,
+    studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Student', required: true },
+    status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' }
+});
+
+const testSchema = new mongoose.Schema({
+    title: { type: String, required: true },
+    classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class', required: true },
+    subjectId: { type: mongoose.Schema.Types.ObjectId, ref: 'Subject', required: true },
+    duration: { type: Number, required: true },
+    startDate: { type: Date, required: true },
+    endDate: { type: Date, required: true },
+    passMark: { type: Number, required: true },
+    instructions: { type: String },
+    questions: [{
+        questionText: { type: String, required: true },
+        options: { type: [String], required: true },
+        correctAnswer: { type: Number, required: true },
+        difficulty: { type: String, enum: ['easy', 'medium', 'hard'], default: 'medium' },
+        explanation: { type: String }
+    }],
+    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Teacher', required: true },
+    isActive: { type: Boolean, default: true },
+    resultsPublished: { type: Boolean, default: false },
+    publishedAt: { type: Date }
+}, {
+    timestamps: true
+});
+
+const questionSetSchema = new mongoose.Schema({
+    title: { type: String, required: true },
+    classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class', required: true },
+    subjectId: { type: mongoose.Schema.Types.ObjectId, ref: 'Subject', required: true },
+    teacherId: { type: mongoose.Schema.Types.ObjectId, ref: 'Teacher', required: true },
+    questions: [{
+        questionText: { type: String, required: true },
+        difficulty: { type: String, enum: ['easy', 'medium', 'hard'], default: 'medium' },
+        options: { type: [String], required: true },
+        correctAnswer: { type: Number, required: true },
+        explanation: { type: String }
+    }],
+    isActive: { type: Boolean, default: true }
+}, {
+    timestamps: true
+});
+
+// ===================================================================
+// *** TEACHER ASSIGNMENT SCHEMA ***
+// ===================================================================
+const teacherAssignmentSchema = new mongoose.Schema({
+    teacher_id: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Teacher',
+        required: true
+    },
+    class_id: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Class',
+        required: true
+    },
+    subject_id: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Subject',
+        required: true
+    },
+    isActive: {
+        type: Boolean,
+        default: true
+    }
+}, {
+    timestamps: true,
+    toJSON: { virtuals: true },
+    toObject: { virtuals: true }
+});
+
+teacherAssignmentSchema.index({ teacher_id: 1, class_id: 1, subject_id: 1 }, { unique: true });
+// ===================================================================
+// *** END OF TEACHER ASSIGNMENT SCHEMA ***
+// ===================================================================
+
+// Create Models
+const Admin = mongoose.model('Admin', adminSchema);
+const Teacher = mongoose.model('Teacher', teacherSchema);
+const Subject = mongoose.model('Subject', subjectSchema);
+const Class = mongoose.model('Class', classSchema);
+const Student = mongoose.model('Student', studentSchema);
+const Question = mongoose.model('Question', questionSchema);
+const StudentSubmission = mongoose.model('StudentSubmission', studentSubmissionSchema);
+const Test = mongoose.model('Test', testSchema);
+const QuestionSet = mongoose.model('QuestionSet', questionSetSchema);
+const TeacherAssignment = mongoose.model('TeacherAssignment', teacherAssignmentSchema);
+
+// 6. Authentication Middleware
+const authenticateToken = (req, res, next) => {
+    try {
+        const authHeader = req.header('Authorization');
+        const token = authHeader && authHeader.split(' ')[1];
+
+        if (!token) {
+            return res.status(401).json({
+                success: false,
+                message: 'Access denied. No token provided.'
+            });
+        }
+
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+        if (decoded.user) {
+            req.user = decoded.user;
+        } else {
+            req.user = decoded;
+        }
+
+        next();
+    } catch (error) {
+        console.error('Auth error:', error);
+        res.status(401).json({
+            success: false,
+            message: 'Token is not valid'
+        });
+    }
+};
+
+const isTeacherOrAdmin = (req, res, next) => {
+    if (!['teacher', 'admin'].includes(req.user.role)) {
+        return res.status(403).json({ success: false, message: 'Access denied. Teacher or Admin role required.' });
+    }
+    next();
+};
+
+// 7. Validation Middleware
+const validate = {
+    createClass: (req, res, next) => {
+        const { name, level, section, session, teacherId, capacity } = req.body;
+
+        if (!name || !level || !section || !session || !teacherId || !capacity) {
+            return res.status(400).json({
+                success: false,
+                message: 'All required fields must be provided'
+            });
+        }
+
+        if (name.length < 2 || name.length > 100) {
+            return res.status(400).json({
+                success: false,
+                message: 'Class name must be between 2 and 100 characters'
+            });
+        }
+
+        if (capacity < 1 || capacity > 200) {
+            return res.status(400).json({
+                success: false,
+                message: 'Capacity must be between 1 and 200'
+            });
+        }
+
+        if (section.length > 10) {
+            return res.status(400).json({
+                success: false,
+                message: 'Section cannot exceed 10 characters'
+            });
+        }
+
+        next();
+    },
+
+    updateClass: (req, res, next) => {
+        const { name, level, section, session, teacherId, capacity } = req.body;
+
+        if (!name || !level || !section || !session || !teacherId || !capacity) {
+            return res.status(400).json({
+                success: false,
+                message: 'All required fields must be provided'
+            });
+        }
+
+        if (name.length < 2 || name.length > 100) {
+            return res.status(400).json({
+                success: false,
+                message: 'Class name must be between 2 and 100 characters'
+            });
+        }
+
+        if (capacity < 1 || capacity > 200) {
+            return res.status(400).json({
+                success: false,
+                message: 'Capacity must be between 1 and 200'
+            });
+        }
+
+        next();
+    }
+};
+
+// 8. Authentication Routes
+
+app.post('/login', async (req, res) => {
+    const { role, ...credentials } = req.body;
+
+    try {
+        let user;
+        if (role === 'admin') {
+            user = await Admin.findOne({ username: credentials.username });
+            if (user && await bcrypt.compare(credentials.password, user.password)) {
+                const token = jwt.sign({ id: user._id, role: 'admin', name: user.name }, process.env.JWT_SECRET, { expiresIn: '24h' });
+                return res.json({ success: true, token, user: { _id: user._id, name: user.name, username: user.username, role: 'admin' } });
+            }
+        } else if (role === 'teacher') {
+            user = await Teacher.findOne({ username: credentials.username });
+            if (user && await bcrypt.compare(credentials.password, user.password)) {
+                const token = jwt.sign({ id: user._id, role: 'teacher' }, process.env.JWT_SECRET, { expiresIn: '24h' });
+                return res.json({ success: true, token, user: { _id: user._id, firstName: user.firstName, lastName: user.lastName, username: user.username, role: 'teacher' } });
+            }
+        } else if (role === 'student') {
+            user = await Student.findOne({ admissionNumber: credentials.admissionNumber });
+            if (user && user.firstName === credentials.firstName) {
+                const token = jwt.sign({ id: user._id, role: 'student' }, process.env.JWT_SECRET, { expiresIn: '24h' });
+                return res.json({ success: true, token, user: { _id: user._id, firstName: user.firstName, lastName: user.lastName, admissionNumber: user.admissionNumber, role: 'student' } });
+            }
+        }
+
+        res.status(401).json({ success: false, message: 'Invalid credentials' });
+
+    } catch (error) {
+        console.error('Login error:', error);
+        res.status(500).json({ success: false, message: 'Server error' });
+    }
+});
+
+app.post('/login/teacher', async (req, res) => {
+    const { username, password } = req.body;
+
+    if (!username || !password) {
+        return res.status(400).json({
+            success: false,
+            message: 'Username and password are required.'
+        });
+    }
+
+    try {
+        const teacher = await Teacher.findOne({ username });
+
+        if (!teacher) {
+            return res.status(401).json({
+                success: false,
+                message: 'Invalid credentials.'
+            });
+        }
+
+        const isMatch = await bcrypt.compare(password, teacher.password);
+
+        if (!isMatch) {
+            return res.status(401).json({
+                success: false,
+                message: 'Invalid credentials.'
+            });
+        }
+
+        const payload = {
+            id: teacher._id,
+            role: 'teacher',
+        };
+
+        jwt.sign(
+            payload,
+            process.env.JWT_SECRET,
+            { expiresIn: '24h' },
+            (err, token) => {
+                if (err) throw err;
+                res.status(200).json({
+                    success: true,
+                    token,
+                    user: {
+                        _id: teacher._id,
+                        username: teacher.username,
+                        firstName: teacher.firstName,
+                        lastName: teacher.lastName,
+                        role: 'teacher'
+                    }
+                });
+            }
+        );
+
+    } catch (err) {
+        console.error('Teacher login error:', err.message);
+        res.status(500).send('Server error');
+    }
+});
+
+app.post('/login/student', async (req, res) => {
+    const { admissionNumber, firstName, lastName } = req.body;
+
+    if (!admissionNumber || !firstName) {
+        return res.status(400).json({
+            success: false,
+            message: 'Admission Number and First Name are required.'
+        });
+    }
+
+    try {
+        const student = await Student.findOne({ admissionNumber });
+
+        if (!student) {
+            return res.status(401).json({
+                success: false,
+                message: 'Invalid admission number.'
+            });
+        }
+
+        if (student.firstName !== firstName || (lastName && student.lastName !== lastName)) {
+            return res.status(401).json({
+                success: false,
+                message: 'Invalid credentials.'
+            });
+        }
+
+        const payload = {
+            id: student._id,
+            role: 'student',
+        };
+
+        jwt.sign(
+            payload,
+            process.env.JWT_SECRET,
+            { expiresIn: '24h' },
+            (err, token) => {
+                if (err) throw err;
+                res.status(200).json({
+                    success: true,
+                    token,
+                    user: {
+                        _id: student._id,
+                        firstName: student.firstName,
+                        lastName: student.lastName,
+                        admissionNumber: student.admissionNumber,
+                        role: 'student'
+                    }
+                });
+            }
+        );
+
+    } catch (err) {
+        console.error('Student login error:', err.message);
+        res.status(500).send('Server error');
+    }
+});
+
+// ===================================================================
+// *** DASHBOARD AND COUNT ROUTES ***
+// ===================================================================
+
+app.get('/teachers/count', authenticateToken, async (req, res) => {
+    try {
+        const count = await Teacher.countDocuments();
+        res.json({ success: true, count });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/students/count', authenticateToken, async (req, res) => {
+    try {
+        const count = await Student.countDocuments();
+        res.json({ success: true, count });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/classes/count', authenticateToken, async (req, res) => {
+    try {
+        const count = await Class.countDocuments({ isActive: true });
+        res.json({ success: true, count });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/subjects/count', authenticateToken, async (req, res) => {
+    try {
+        const count = await Subject.countDocuments();
+        res.json({ success: true, count });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/questions/count', authenticateToken, async (req, res) => {
+    try {
+        const count = await Question.countDocuments();
+        res.json({ success: true, count });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/tests/count', authenticateToken, async (req, res) => {
+    try {
+        const count = await Test.countDocuments({ isActive: true });
+        res.json({ success: true, count });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/dashboard/stats', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role === 'admin' || req.user.role === 'teacher') {
+            const [
+                teachersCount,
+                studentsCount,
+                classesCount,
+                subjectsCount,
+                questionsCount,
+                testsCount
+            ] = await Promise.all([
+                Teacher.countDocuments(),
+                Student.countDocuments(),
+                Class.countDocuments({ isActive: true }),
+                Subject.countDocuments(),
+                Question.countDocuments(),
+                Test.countDocuments({ isActive: true })
+            ]);
+
+            return res.json({
+                success: true,
+                data: {
+                    teachers: teachersCount,
+                    students: studentsCount,
+                    classes: classesCount,
+                    subjects: subjectsCount,
+                    questions: questionsCount,
+                    tests: testsCount
+                }
+            });
+        }
+
+        if (req.user.role === 'student') {
+            const student = await Student.findById(req.user.id);
+            if (!student) {
+                return res.status(404).json({ success: false, message: 'Student not found' });
+            }
+
+            const now = new Date();
+            const availableTestsCount = await Test.countDocuments({
+                classId: student.classId,
+                isActive: true,
+                startDate: { $lte: now },
+                endDate: { $gte: now }
+            });
+
+            const takenTestsCount = student.testResults.length;
+
+            return res.json({
+                success: true,
+                data: {
+                    availableTests: availableTestsCount,
+                    takenTests: takenTestsCount,
+                }
+            });
+        }
+
+        res.json({
+            success: true,
+            data: {}
+        });
+    } catch (error) {
+        console.error('Error fetching dashboard stats:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/student/dashboard', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'student') {
+            return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
+        }
+
+        const student = await Student.findById(req.user.id).populate('classId', 'name level section');
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found' });
+        }
+
+        const now = new Date();
+        const availableTests = await Test.find({
+            classId: student.classId._id,
+            isActive: true,
+            startDate: { $lte: now },
+            endDate: { $gte: now }
+        })
+            .populate('subjectId', 'name')
+            .select('title duration startDate endDate')
+            .sort({ startDate: 1 });
+
+        const recentResults = student.testResults
+            .sort((a, b) => new Date(b.date) - new Date(a.date))
+            .slice(0, 5);
+
+        const detailedResults = await Promise.all(
+            recentResults.map(async (result) => {
+                const test = await Test.findById(result.testId)
+                    .populate('subjectId', 'name')
+                    .select('title');
+
+                return {
+                    ...result.toObject(),
+                    testTitle: test ? test.title : 'Unknown Test',
+                    subjectName: test && test.subjectId ? test.subjectId.name : 'Unknown Subject'
+                };
+            })
+        );
+
+        res.json({
+            success: true,
+            data: {
+                student: {
+                    _id: student._id,
+                    firstName: student.firstName,
+                    lastName: student.lastName,
+                    admissionNumber: student.admissionNumber,
+                    class: student.classId
+                },
+                availableTests,
+                recentResults: detailedResults,
+                stats: {
+                    totalTests: student.testResults.length,
+                    averageScore: student.testResults.length > 0
+                        ? Math.round(student.testResults.reduce((sum, result) => sum + result.percentage, 0) / student.testResults.length)
+                        : 0
+                }
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching student dashboard:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** TEACHER ROUTES ***
+// ===================================================================
+
+app.get('/teachers', authenticateToken, async (req, res) => {
+    try {
+        const teachers = await Teacher.find().populate('subjects');
+        res.json({ success: true, data: teachers });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/teachers', authenticateToken, async (req, res) => {
+    try {
+        const { password, ...teacherData } = req.body;
+        const hashedPassword = await bcrypt.hash(password, 10);
+        const teacher = new Teacher({ ...teacherData, password: hashedPassword });
+        await teacher.save();
+        res.status(201).json({ success: true, data: teacher });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.put('/teachers/:id', authenticateToken, async (req, res) => {
+    try {
+        const { password, ...updateData } = req.body;
+
+        if (password && password.trim() !== '') {
+            const salt = await bcrypt.genSalt(10);
+            updateData.password = await bcrypt.hash(password, salt);
+        }
+
+        const teacher = await Teacher.findByIdAndUpdate(
+            req.params.id,
+            updateData,
+            { new: true, runValidators: true }
+        ).populate('subjects');
+
+        if (!teacher) {
+            return res.status(404).json({ success: false, message: 'Teacher not found' });
+        }
+
+        res.json({ success: true, data: teacher });
+    } catch (error) {
+        console.error('Error updating teacher:', error);
+        res.status(500).json({ success: false, message: 'Server error' });
+    }
+});
+
+app.delete('/teachers/:id', authenticateToken, async (req, res) => {
+    try {
+        await Teacher.findByIdAndDelete(req.params.id);
+        res.json({ success: true, message: 'Teacher deleted successfully' });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+// ===================================================================
+// *** SUBJECT ROUTES ***
+// ===================================================================
+
+app.get('/subjects', authenticateToken, async (req, res) => {
+    try {
+        const subjects = await Subject.find();
+        res.json({ success: true, data: subjects });
+    } catch (error) {
+        console.error('Error fetching subjects:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/subjects', authenticateToken, async (req, res) => {
+    try {
+        const subject = new Subject(req.body);
+        await subject.save();
+        res.status(201).json({ success: true, data: subject });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.put('/subjects/:id', authenticateToken, async (req, res) => {
+    try {
+        const { name, code, classLevel, description } = req.body;
+
+        const subject = await Subject.findById(req.params.id);
+        if (!subject) {
+            return res.status(404).json({
+                success: false,
+                message: 'Subject not found'
+            });
+        }
+
+        if (code && code !== subject.code) {
+            const existingSubject = await Subject.findOne({
+                code: code,
+                _id: { $ne: req.params.id }
+            });
+            if (existingSubject) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Subject code already exists'
+                });
+            }
+        }
+
+        if (name && name !== subject.name) {
+            const existingSubject = await Subject.findOne({
+                name: name,
+                _id: { $ne: req.params.id }
+            });
+            if (existingSubject) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Subject name already exists'
+                });
+            }
+        }
+
+        const updatedSubject = await Subject.findByIdAndUpdate(
+            req.params.id,
+            { name, code, classLevel, description },
+            { new: true, runValidators: true }
+        );
+
+        res.json({
+            success: true,
+            message: 'Subject updated successfully',
+            data: updatedSubject
+        });
+    } catch (error) {
+        console.error('Error updating subject:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.delete('/subjects/:id', authenticateToken, async (req, res) => {
+    try {
+        const relatedQuestions = await Question.countDocuments({ subjectId: req.params.id });
+        if (relatedQuestions > 0) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot delete subject. It is used by ${relatedQuestions} question(s).`
+            });
+        }
+
+        const relatedClasses = await Class.countDocuments({ subjects: req.params.id });
+        if (relatedClasses > 0) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot delete subject. It is assigned to ${relatedClasses} class(es).`
+            });
+        }
+
+        await Subject.findByIdAndDelete(req.params.id);
+        res.json({ success: true, message: 'Subject deleted successfully' });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/subjects/by-class/:classId', authenticateToken, async (req, res) => {
+    try {
+        const { classId } = req.params;
+
+        const classData = await Class.findById(classId).select('subjects');
+        if (!classData) {
+            return res.status(404).json({
+                success: false,
+                message: 'Class not found'
+            });
+        }
+
+        const subjects = await Subject.find({ _id: { $in: classData.subjects } });
+
+        res.json({
+            success: true,
+            data: subjects
+        });
+    } catch (error) {
+        console.error('Error fetching subjects for class:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** CLASS ROUTES ***
+// ===================================================================
+
+app.get('/classes', authenticateToken, async (req, res) => {
+    try {
+        const { page = 1, limit = 10, search, level, teacherId } = req.query;
+        const skip = (page - 1) * limit;
+
+        const query = { isActive: true };
+
+        if (search) {
+            query.name = { $regex: search, $options: 'i' };
+        }
+
+        if (level) {
+            query.level = level;
+        }
+
+        if (teacherId) {
+            query.teacherId = teacherId;
+        }
+
+        const classes = await Class.find(query)
+            .populate('teacherId', 'firstName lastName email')
+            .populate('subjects', 'name code')
+            .sort({ name: 1, section: 1 })
+            .skip(skip)
+            .limit(parseInt(limit));
+
+        const total = await Class.countDocuments(query);
+
+        res.json({
+            success: true,
+            data: classes,
+            pagination: {
+                page: parseInt(page),
+                limit: parseInt(limit),
+                total,
+                pages: Math.ceil(total / limit)
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching classes:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/classes/:id', authenticateToken, async (req, res) => {
+    try {
+        const classData = await Class.findById(req.params.id)
+            .populate('teacherId', 'firstName lastName email')
+            .populate('subjects', 'name code description')
+            .populate('students', 'firstName lastName admissionNumber');
+
+        if (!classData) {
+            return res.status(404).json({
+                success: false,
+                message: 'Class not found'
+            });
+        }
+
+        res.json({
+            success: true,
+            data: classData
+        });
+    } catch (error) {
+        console.error('Error fetching class:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.post('/classes', authenticateToken, validate.createClass, async (req, res) => {
+    try {
+        const teacher = await Teacher.findById(req.body.teacherId);
+        if (!teacher) {
+            return res.status(400).json({
+                success: false,
+                message: 'Teacher not found'
+            });
+        }
+
+        if (req.body.subjects && req.body.subjects.length > 0) {
+            const subjectCount = await Subject.countDocuments({ _id: { $in: req.body.subjects } });
+            if (subjectCount !== req.body.subjects.length) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'One or more subjects not found'
+                });
+            }
+        }
+
+        const classData = new Class(req.body);
+        await classData.save();
+
+        await classData.populate(['teacherId', 'subjects']);
+
+        res.status(201).json({
+            success: true,
+            message: 'Class created successfully',
+            data: classData
+        });
+    } catch (error) {
+        console.error('Error creating class:', error);
+
+        if (error.code === 11000) {
+            return res.status(400).json({
+                success: false,
+                message: 'Class with this name, level, section, and session already exists'
+            });
+        }
+
+        if (error.code === 'DUPLICATE_CLASS') {
+            return res.status(400).json({
+                success: false,
+                message: error.message
+            });
+        }
+
+        if (error.name === 'ValidationError') {
+            const errors = Object.values(error.errors).map(err => err.message);
+            return res.status(400).json({
+                success: false,
+                message: 'Validation error',
+                errors
+            });
+        }
+
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.put('/classes/:id', authenticateToken, validate.updateClass, async (req, res) => {
+    try {
+        const existingClass = await Class.findById(req.params.id);
+
+        if (!existingClass) {
+            return res.status(404).json({
+                success: false,
+                message: 'Class not found'
+            });
+        }
+
+        const duplicateClass = await Class.findOne({
+            _id: { $ne: req.params.id },
+            name: req.body.name,
+            level: req.body.level,
+            section: req.body.section,
+            session: req.body.session
+        });
+
+        if (duplicateClass) {
+            return res.status(400).json({
+                success: false,
+                message: 'Class with this name, level, section, and session already exists'
+            });
+        }
+
+        const updatedClass = await Class.findByIdAndUpdate(
+            req.params.id,
+            req.body,
+            { new: true, runValidators: true }
+        ).populate(['teacherId', 'subjects']);
+
+        res.json({
+            success: true,
+            message: 'Class updated successfully',
+            data: updatedClass
+        });
+    } catch (error) {
+        console.error('Error updating class:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.delete('/classes/:id', authenticateToken, async (req, res) => {
+    try {
+        const classToDelete = await Class.findById(req.params.id);
+
+        if (!classToDelete) {
+            return res.status(404).json({
+                success: false,
+                message: 'Class not found'
+            });
+        }
+
+        const studentCount = await Student.countDocuments({ classId: req.params.id });
+        if (studentCount > 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'Cannot delete class with enrolled students.',
+                studentCount
+            });
+        }
+
+        await Class.findByIdAndUpdate(req.params.id, { isActive: false });
+
+        res.json({
+            success: true,
+            message: 'Class deleted successfully'
+        });
+    } catch (error) {
+        console.error('Error deleting class:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/classes/teacher/:teacherId', authenticateToken, async (req, res) => {
+    try {
+        const classes = await Class.find({
+            teacherId: req.params.teacherId,
+            isActive: true
+        })
+            .populate('subjects', 'name code')
+            .sort({ name: 1 });
+
+        res.json({
+            success: true,
+            data: classes
+        });
+    } catch (error) {
+        console.error('Error fetching teacher classes:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/classes-with-subjects/:id', authenticateToken, async (req, res) => {
+    try {
+        const { id } = req.params;
+
+        const classData = await Class.findById(id);
+        if (!classData) {
+            return res.status(404).json({
+                success: false,
+                message: 'Class not found'
+            });
+        }
+
+        const matchingSubjects = await Subject.find({
+            $or: [
+                { classLevel: classData.level },
+                { classLevel: classData.name }
+            ]
+        });
+
+        res.json({
+            success: true,
+            data: {
+                ...classData.toObject(),
+                subjects: matchingSubjects
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching class with subjects:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** STUDENT ROUTES ***
+// ===================================================================
+
+app.get('/students', authenticateToken, async (req, res) => {
+    try {
+        const students = await Student.find().populate('classId');
+        res.json({ success: true, data: students });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/students/:id', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role === 'student' && req.user.id !== req.params.id) {
+            return res.status(403).json({ success: false, message: 'Access denied. You can only view your own profile.' });
+        }
+
+        const student = await Student.findById(req.params.id)
+            .populate('classId', 'name level section');
+
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found'
+            });
+        }
+
+        res.json({
+            success: true,
+            data: student
+        });
+    } catch (error) {
+        console.error('Error fetching student:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.post('/students', authenticateToken, async (req, res) => {
+    try {
+        const student = new Student(req.body);
+        await student.save();
+
+        if (student.classId) {
+            await Class.findByIdAndUpdate(student.classId, { $push: { students: student._id } });
+        }
+
+        res.status(201).json({ success: true, data: student });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.put('/students/:id', authenticateToken, async (req, res) => {
+    try {
+        const { firstName, lastName, admissionNumber, classId, gender } = req.body;
+
+        const student = await Student.findById(req.params.id);
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found'
+            });
+        }
+
+        if (admissionNumber && admissionNumber !== student.admissionNumber) {
+            const existingStudent = await Student.findOne({
+                admissionNumber: admissionNumber,
+                _id: { $ne: req.params.id }
+            });
+            if (existingStudent) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Admission number already exists'
+                });
+            }
+        }
+
+        let oldClassId = student.classId;
+        let newClassId = classId;
+
+        const updatedStudent = await Student.findByIdAndUpdate(
+            req.params.id,
+            { firstName, lastName, admissionNumber, classId, gender },
+            { new: true, runValidators: true }
+        ).populate('classId');
+
+        if (oldClassId && oldClassId.toString() !== newClassId?.toString()) {
+            await Class.findByIdAndUpdate(oldClassId, { $pull: { students: req.params.id } });
+
+            if (newClassId) {
+                await Class.findByIdAndUpdate(newClassId, { $push: { students: req.params.id } });
+            }
+        }
+
+        res.json({
+            success: true,
+            message: 'Student updated successfully',
+            data: updatedStudent
+        });
+    } catch (error) {
+        console.error('Error updating student:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.delete('/students/:id', authenticateToken, async (req, res) => {
+    try {
+        const student = await Student.findByIdAndDelete(req.params.id);
+        if (student && student.classId) {
+            await Class.findByIdAndUpdate(student.classId, { $pull: { students: student._id } });
+        }
+        res.json({ success: true, message: 'Student deleted successfully' });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.delete('/students/:studentId/test-results/:testId', authenticateToken, async (req, res) => {
+    try {
+        const { studentId, testId } = req.params;
+
+        console.log(`[DELETE TEST RESULT] Attempting to delete test result for student ${studentId}, test ${testId}`);
+
+        const student = await Student.findById(studentId);
+        if (!student) {
+            console.log(`[DELETE TEST RESULT] Student not found: ${studentId}`);
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found'
+            });
+        }
+
+        const testResultIndex = student.testResults.findIndex(
+            result => result.testId.toString() === testId
+        );
+
+        if (testResultIndex === -1) {
+            console.log(`[DELETE TEST RESULT] Test result not found for test ${testId}`);
+            return res.status(404).json({
+                success: false,
+                message: 'Test result not found'
+            });
+        }
+
+        const removedResult = student.testResults.splice(testResultIndex, 1)[0];
+        await student.save();
+
+        console.log(`[DELETE TEST RESULT] Successfully deleted test result:`, removedResult);
+
+        res.json({
+            success: true,
+            message: 'Test result deleted successfully',
+            data: {
+                studentId: student._id,
+                testId: testId,
+                deletedResult: removedResult
+            }
+        });
+    } catch (error) {
+        console.error('[DELETE TEST RESULT] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** TEACHER ASSIGNMENT ROUTES ***
+// ===================================================================
+
+// ===================================================================
+// *** TEACHER ASSIGNMENT ROUTES ***
+// ===================================================================
+
+// GET all assignments (with filtering and role-based access)
+app.get('/teacher-assignments', authenticateToken, async (req, res) => {
+    try {
+        const query = { isActive: true };
+        
+        if (req.user.role === 'teacher') {
+            query.teacher_id = req.user.id;
+        } else if (!['admin'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        // Support both naming conventions for query filters
+        if (req.query.teacherId || req.query.teacher_id) query.teacher_id = req.query.teacherId || req.query.teacher_id;
+        if (req.query.classId || req.query.class_id) query.class_id = req.query.classId || req.query.class_id;
+        if (req.query.subjectId || req.query.subject_id) query.subject_id = req.query.subjectId || req.query.subject_id;
+
+        const assignments = await TeacherAssignment.find(query)
+            .populate('teacher_id', 'firstName lastName email username')
+            .populate('class_id', 'name level section')
+            .populate('subject_id', 'name code')
+            .sort({ createdAt: -1 });
+
+        const formattedAssignments = await Promise.all(assignments.map(async (assignment) => {
+            const questionCount = await Question.countDocuments({
+                teacherId: assignment.teacher_id,
+                subjectId: assignment.subject_id,
+                classId: assignment.class_id
+            });
+
+            const testCount = await Test.countDocuments({
+                classId: assignment.class_id,
+                subjectId: assignment.subject_id,
+                createdBy: assignment.teacher_id,
+                isActive: true
+            });
+
+            return {
+                id: assignment._id,
+                teacher_id: assignment.teacher_id,
+                teacherId: assignment.teacher_id, // Support both naming conventions
+                teacher_name: assignment.teacher_id 
+                    ? `${assignment.teacher_id.firstName} ${assignment.teacher_id.lastName}` 
+                    : 'Unknown',
+                teacher_email: assignment.teacher_id ? assignment.teacher_id.email : '',
+                teacher_username: assignment.teacher_id ? assignment.teacher_id.username : '',
+                class_id: assignment.class_id,
+                classId: assignment.class_id, // Support both naming conventions
+                class_name: assignment.class_id 
+                    ? `${assignment.class_id.name} ${assignment.class_id.section || ''}`.trim() 
+                    : 'Unknown',
+                class_level: assignment.class_id ? assignment.class_id.level : '',
+                subject_id: assignment.subject_id,
+                subjectId: assignment.subject_id, // Support both naming conventions
+                subject_name: assignment.subject_id ? assignment.subject_id.name : 'Unknown',
+                subject_code: assignment.subject_id ? assignment.subject_id.code : '',
+                question_count: questionCount,
+                test_count: testCount,
+                is_active: assignment.isActive,
+                created_at: assignment.createdAt,
+                updated_at: assignment.updatedAt
+            };
+        }));
+
+        res.json({ success: true, data: formattedAssignments });
+    } catch (error) {
+        console.error('[TEACHER ASSIGNMENTS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET assignment count
+app.get('/teacher-assignments/count', authenticateToken, async (req, res) => {
+    try {
+        const query = { isActive: true };
+        
+        if (req.user.role === 'teacher') {
+            query.teacher_id = req.user.id;
+        } else if (!['admin'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        // Support both naming conventions
+        if (req.query.classId || req.query.class_id) query.class_id = req.query.classId || req.query.class_id;
+        if (req.query.subjectId || req.query.subject_id) query.subject_id = req.query.subjectId || req.query.subject_id;
+        if (req.query.teacherId || req.query.teacher_id) query.teacher_id = req.query.teacherId || req.query.teacher_id;
+
+        const count = await TeacherAssignment.countDocuments(query);
+        res.json({ success: true, count });
+    } catch (error) {
+        console.error('[TEACHER ASSIGNMENTS] Error:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+// GET single assignment by ID
+app.get('/teacher-assignments/:id', authenticateToken, async (req, res) => {
+    try {
+        const assignment = await TeacherAssignment.findById(req.params.id)
+            .populate('teacher_id', 'firstName lastName email username phone qualification experience')
+            .populate('class_id', 'name level section session capacity')
+            .populate('subject_id', 'name code classLevel description');
+
+        if (!assignment) {
+            return res.status(404).json({ success: false, message: 'Assignment not found.' });
+        }
+
+        if (req.user.role === 'teacher' && assignment.teacher_id._id.toString() !== req.user.id) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const questionCount = await Question.countDocuments({
+            teacherId: assignment.teacher_id,
+            subjectId: assignment.subject_id,
+            classId: assignment.class_id
+        });
+
+        const testCount = await Test.countDocuments({
+            classId: assignment.class_id,
+            subjectId: assignment.subject_id,
+            createdBy: assignment.teacher_id,
+            isActive: true
+        });
+
+        const formattedAssignment = {
+            id: assignment._id,
+            teacher_id: assignment.teacher_id,
+            teacherId: assignment.teacher_id, // Support both
+            teacher_name: assignment.teacher_id 
+                ? `${assignment.teacher_id.firstName} ${assignment.teacher_id.lastName}` 
+                : 'Unknown',
+            teacher_email: assignment.teacher_id ? assignment.teacher_id.email : '',
+            teacher_username: assignment.teacher_id ? assignment.teacher_id.username : '',
+            teacher_phone: assignment.teacher_id ? assignment.teacher_id.phone : '',
+            teacher_qualification: assignment.teacher_id ? assignment.teacher_id.qualification : '',
+            teacher_experience: assignment.teacher_id ? assignment.teacher_id.experience : 0,
+            class_id: assignment.class_id,
+            classId: assignment.class_id, // Support both
+            class_name: assignment.class_id 
+                ? `${assignment.class_id.name} ${assignment.class_id.section || ''}`.trim() 
+                : 'Unknown',
+            class_level: assignment.class_id ? assignment.class_id.level : '',
+            class_session: assignment.class_id ? assignment.class_id.session : '',
+            class_capacity: assignment.class_id ? assignment.class_id.capacity : 0,
+            subject_id: assignment.subject_id,
+            subjectId: assignment.subject_id, // Support both
+            subject_name: assignment.subject_id ? assignment.subject_id.name : 'Unknown',
+            subject_code: assignment.subject_id ? assignment.subject_id.code : '',
+            subject_description: assignment.subject_id ? assignment.subject_id.description : '',
+            question_count: questionCount,
+            test_count: testCount,
+            is_active: assignment.isActive,
+            created_at: assignment.createdAt,
+            updated_at: assignment.updatedAt
+        };
+
+        res.json({ success: true, data: formattedAssignment });
+    } catch (error) {
+        console.error('[TEACHER ASSIGNMENTS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET assignments by teacher ID
+app.get('/teacher-assignments/teacher/:teacherId', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role === 'teacher' && req.user.id !== req.params.teacherId) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        if (!mongoose.Types.ObjectId.isValid(req.params.teacherId)) {
+            return res.status(400).json({ success: false, message: 'Invalid teacher ID format.' });
+        }
+
+        const assignments = await TeacherAssignment.find({
+            teacher_id: req.params.teacherId,
+            isActive: true
+        })
+            .populate('teacher_id', 'firstName lastName email username')
+            .populate('class_id', 'name level section')
+            .populate('subject_id', 'name code')
+            .sort({ createdAt: -1 });
+
+        const formattedAssignments = await Promise.all(assignments.map(async (assignment) => {
+            const questionCount = await Question.countDocuments({
+                teacherId: assignment.teacher_id,
+                subjectId: assignment.subject_id,
+                classId: assignment.class_id
+            });
+
+            const testCount = await Test.countDocuments({
+                classId: assignment.class_id,
+                subjectId: assignment.subject_id,
+                createdBy: assignment.teacher_id,
+                isActive: true
+            });
+
+            return {
+                id: assignment._id,
+                teacher_id: assignment.teacher_id,
+                teacherId: assignment.teacher_id,
+                teacher_name: assignment.teacher_id 
+                    ? `${assignment.teacher_id.firstName} ${assignment.teacher_id.lastName}` 
+                    : 'Unknown',
+                class_id: assignment.class_id,
+                classId: assignment.class_id,
+                class_name: assignment.class_id 
+                    ? `${assignment.class_id.name} ${assignment.class_id.section || ''}`.trim() 
+                    : 'Unknown',
+                class_level: assignment.class_id ? assignment.class_id.level : '',
+                subject_id: assignment.subject_id,
+                subjectId: assignment.subject_id,
+                subject_name: assignment.subject_id ? assignment.subject_id.name : 'Unknown',
+                subject_code: assignment.subject_id ? assignment.subject_id.code : '',
+                question_count: questionCount,
+                test_count: testCount,
+                created_at: assignment.createdAt
+            };
+        }));
+
+        res.json({ success: true, data: formattedAssignments });
+    } catch (error) {
+        console.error('[TEACHER ASSIGNMENTS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET assignments by class ID
+app.get('/teacher-assignments/class/:classId', authenticateToken, async (req, res) => {
+    try {
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        if (!mongoose.Types.ObjectId.isValid(req.params.classId)) {
+            return res.status(400).json({ success: false, message: 'Invalid class ID format.' });
+        }
+
+        const assignments = await TeacherAssignment.find({
+            class_id: req.params.classId,
+            isActive: true
+        })
+            .populate('teacher_id', 'firstName lastName email username phone')
+            .populate('class_id', 'name level section')
+            .populate('subject_id', 'name code')
+            .sort({ createdAt: -1 });
+
+        const formattedAssignments = await Promise.all(assignments.map(async (assignment) => {
+            const questionCount = await Question.countDocuments({
+                teacherId: assignment.teacher_id,
+                subjectId: assignment.subject_id,
+                classId: assignment.class_id
+            });
+
+            return {
+                id: assignment._id,
+                teacher_id: assignment.teacher_id,
+                teacherId: assignment.teacher_id,
+                teacher_name: assignment.teacher_id 
+                    ? `${assignment.teacher_id.firstName} ${assignment.teacher_id.lastName}` 
+                    : 'Unknown',
+                teacher_email: assignment.teacher_id ? assignment.teacher_id.email : '',
+                teacher_phone: assignment.teacher_id ? assignment.teacher_id.phone : '',
+                class_id: assignment.class_id,
+                classId: assignment.class_id,
+                class_name: assignment.class_id 
+                    ? `${assignment.class_id.name} ${assignment.class_id.section || ''}`.trim() 
+                    : 'Unknown',
+                subject_id: assignment.subject_id,
+                subjectId: assignment.subject_id,
+                subject_name: assignment.subject_id ? assignment.subject_id.name : 'Unknown',
+                subject_code: assignment.subject_id ? assignment.subject_id.code : '',
+                question_count: questionCount,
+                created_at: assignment.createdAt
+            };
+        }));
+
+        res.json({ success: true, data: formattedAssignments });
+    } catch (error) {
+        console.error('[TEACHER ASSIGNMENTS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST create assignment - FIXED to accept both naming conventions
+app.post('/teacher-assignments', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        // Support both naming conventions (snake_case and camelCase)
+        const teacher_id = req.body.teacher_id || req.body.teacherId;
+        const class_id = req.body.class_id || req.body.classId;
+        const subject_id = req.body.subject_id || req.body.subjectId;
+
+        if (!teacher_id || !class_id || !subject_id) {
+            console.log('[TEACHER ASSIGNMENTS] Request body:', JSON.stringify(req.body, null, 2));
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Teacher, Class, and Subject are required.',
+                received: {
+                    teacher_id: req.body.teacher_id,
+                    teacherId: req.body.teacherId,
+                    class_id: req.body.class_id,
+                    classId: req.body.classId,
+                    subject_id: req.body.subject_id,
+                    subjectId: req.body.subjectId
+                }
+            });
+        }
+
+        // Validate ObjectIds
+        if (!mongoose.Types.ObjectId.isValid(teacher_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid teacher ID format.' });
+        }
+        if (!mongoose.Types.ObjectId.isValid(class_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid class ID format.' });
+        }
+        if (!mongoose.Types.ObjectId.isValid(subject_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid subject ID format.' });
+        }
+
+        const [teacherExists, classExists, subjectExists] = await Promise.all([
+            Teacher.findById(teacher_id),
+            Class.findById(class_id),
+            Subject.findById(subject_id)
+        ]);
+
+        if (!teacherExists) return res.status(404).json({ success: false, message: 'Teacher not found.' });
+        if (!classExists) return res.status(404).json({ success: false, message: 'Class not found.' });
+        if (!subjectExists) return res.status(404).json({ success: false, message: 'Subject not found.' });
+
+        if (!classExists.isActive) {
+            return res.status(400).json({ success: false, message: 'Cannot assign to an inactive class.' });
+        }
+
+        const assignment = new TeacherAssignment({ teacher_id, class_id, subject_id });
+        await assignment.save();
+
+        await assignment.populate('teacher_id', 'firstName lastName email username');
+        await assignment.populate('class_id', 'name level section');
+        await assignment.populate('subject_id', 'name code');
+
+        res.status(201).json({
+            success: true,
+            message: 'Assignment created successfully',
+            data: {
+                id: assignment._id,
+                teacher_id: assignment.teacher_id,
+                teacherId: assignment.teacher_id,
+                teacher_name: `${assignment.teacher_id.firstName} ${assignment.teacher_id.lastName}`,
+                class_id: assignment.class_id,
+                classId: assignment.class_id,
+                class_name: `${assignment.class_id.name} ${assignment.class_id.section || ''}`.trim(),
+                subject_id: assignment.subject_id,
+                subjectId: assignment.subject_id,
+                subject_name: assignment.subject_id.name,
+                is_active: assignment.isActive,
+                created_at: assignment.createdAt
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER ASSIGNMENTS] Error creating:', error);
+        
+        if (error.code === 11000) {
+            return res.status(409).json({ 
+                success: false, 
+                message: 'This teacher is already assigned to this class and subject.' 
+            });
+        }
+        
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// PUT update assignment - FIXED to accept both naming conventions
+app.put('/teacher-assignments/:id', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({ success: false, message: 'Invalid assignment ID format.' });
+        }
+
+        const assignment = await TeacherAssignment.findById(req.params.id);
+        if (!assignment) {
+            return res.status(404).json({ success: false, message: 'Assignment not found.' });
+        }
+
+        // Support both naming conventions
+        const teacher_id = req.body.teacher_id !== undefined ? (req.body.teacher_id || req.body.teacherId) : undefined;
+        const class_id = req.body.class_id !== undefined ? (req.body.class_id || req.body.classId) : undefined;
+        const subject_id = req.body.subject_id !== undefined ? (req.body.subject_id || req.body.subjectId) : undefined;
+        const isActive = req.body.isActive !== undefined ? req.body.isActive : (req.body.is_active !== undefined ? req.body.is_active : undefined);
+
+        // Validate ObjectIds if provided
+        if (teacher_id && !mongoose.Types.ObjectId.isValid(teacher_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid teacher ID format.' });
+        }
+        if (class_id && !mongoose.Types.ObjectId.isValid(class_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid class ID format.' });
+        }
+        if (subject_id && !mongoose.Types.ObjectId.isValid(subject_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid subject ID format.' });
+        }
+
+        // Validate new references if they're being changed
+        if (teacher_id && teacher_id !== assignment.teacher_id.toString()) {
+            const teacherExists = await Teacher.findById(teacher_id);
+            if (!teacherExists) return res.status(404).json({ success: false, message: 'Teacher not found.' });
+        }
+
+        if (class_id && class_id !== assignment.class_id.toString()) {
+            const classExists = await Class.findById(class_id);
+            if (!classExists) return res.status(404).json({ success: false, message: 'Class not found.' });
+            if (!classExists.isActive) {
+                return res.status(400).json({ success: false, message: 'Cannot assign to an inactive class.' });
+            }
+        }
+
+        if (subject_id && subject_id !== assignment.subject_id.toString()) {
+            const subjectExists = await Subject.findById(subject_id);
+            if (!subjectExists) return res.status(404).json({ success: false, message: 'Subject not found.' });
+        }
+
+        // Update only provided fields
+        if (teacher_id) assignment.teacher_id = teacher_id;
+        if (class_id) assignment.class_id = class_id;
+        if (subject_id) assignment.subject_id = subject_id;
+        if (typeof isActive === 'boolean') assignment.isActive = isActive;
+        
+        await assignment.save();
+
+        await assignment.populate('teacher_id', 'firstName lastName email username');
+        await assignment.populate('class_id', 'name level section');
+        await assignment.populate('subject_id', 'name code');
+
+        res.json({
+            success: true,
+            message: 'Assignment updated successfully',
+            data: {
+                id: assignment._id,
+                teacher_id: assignment.teacher_id,
+                teacherId: assignment.teacher_id,
+                teacher_name: `${assignment.teacher_id.firstName} ${assignment.teacher_id.lastName}`,
+                class_id: assignment.class_id,
+                classId: assignment.class_id,
+                class_name: `${assignment.class_id.name} ${assignment.class_id.section || ''}`.trim(),
+                subject_id: assignment.subject_id,
+                subjectId: assignment.subject_id,
+                subject_name: assignment.subject_id.name,
+                is_active: assignment.isActive,
+                updated_at: assignment.updatedAt
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER ASSIGNMENTS] Error updating:', error);
+        
+        if (error.code === 11000) {
+            return res.status(409).json({ 
+                success: false, 
+                message: 'This teacher is already assigned to this class and subject.' 
+            });
+        }
+        
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// DELETE assignment (soft delete)
+app.delete('/teacher-assignments/:id', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({ success: false, message: 'Invalid assignment ID format.' });
+        }
+
+        const assignment = await TeacherAssignment.findById(req.params.id);
+        if (!assignment) {
+            return res.status(404).json({ success: false, message: 'Assignment not found.' });
+        }
+
+        assignment.isActive = false;
+        await assignment.save();
+
+        res.json({
+            success: true,
+            message: 'Assignment deleted successfully'
+        });
+    } catch (error) {
+        console.error('[TEACHER ASSIGNMENTS] Error deleting:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// DELETE assignment (permanent - admin only)
+app.delete('/teacher-assignments/:id/permanent', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({ success: false, message: 'Invalid assignment ID format.' });
+        }
+
+        const assignment = await TeacherAssignment.findById(req.params.id);
+        if (!assignment) {
+            return res.status(404).json({ success: false, message: 'Assignment not found.' });
+        }
+
+        await TeacherAssignment.findByIdAndDelete(req.params.id);
+
+        res.json({
+            success: true,
+            message: 'Assignment permanently deleted successfully'
+        });
+    } catch (error) {
+        console.error('[TEACHER ASSIGNMENTS] Error permanently deleting:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST bulk create assignments - FIXED to accept both naming conventions
+app.post('/teacher-assignments/bulk', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        let { assignments } = req.body;
+
+        if (!assignments || !Array.isArray(assignments) || assignments.length === 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Assignments array is required and must not be empty.' 
+            });
+        }
+
+        // Normalize field names to snake_case for processing
+        assignments = assignments.map(a => ({
+            teacher_id: a.teacher_id || a.teacherId,
+            class_id: a.class_id || a.classId,
+            subject_id: a.subject_id || a.subjectId
+        }));
+
+        const validationErrors = [];
+        for (let i = 0; i < assignments.length; i++) {
+            const { teacher_id, class_id, subject_id } = assignments[i];
+            
+            if (!teacher_id || !class_id || !subject_id) {
+                validationErrors.push({ index: i, message: 'Teacher, Class, and Subject are required.' });
+            }
+            
+            if (teacher_id && !mongoose.Types.ObjectId.isValid(teacher_id)) {
+                validationErrors.push({ index: i, message: 'Invalid teacher ID format.' });
+            }
+            if (class_id && !mongoose.Types.ObjectId.isValid(class_id)) {
+                validationErrors.push({ index: i, message: 'Invalid class ID format.' });
+            }
+            if (subject_id && !mongoose.Types.ObjectId.isValid(subject_id)) {
+                validationErrors.push({ index: i, message: 'Invalid subject ID format.' });
+            }
+        }
+
+        if (validationErrors.length > 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Validation errors', 
+                errors: validationErrors 
+            });
+        }
+
+        const teacherIds = [...new Set(assignments.map(a => a.teacher_id))];
+        const classIds = [...new Set(assignments.map(a => a.class_id))];
+        const subjectIds = [...new Set(assignments.map(a => a.subject_id))];
+
+        const [teachers, classes, subjects] = await Promise.all([
+            Teacher.find({ _id: { $in: teacherIds } }),
+            Class.find({ _id: { $in: classIds }, isActive: true }),
+            Subject.find({ _id: { $in: subjectIds } })
+        ]);
+
+        const teacherMap = new Map(teachers.map(t => [t._id.toString(), t]));
+        const classMap = new Map(classes.map(c => [c._id.toString(), c]));
+        const subjectMap = new Map(subjects.map(s => [s._id.toString(), s]));
+
+        const notFoundErrors = [];
+        for (let i = 0; i < assignments.length; i++) {
+            const { teacher_id, class_id, subject_id } = assignments[i];
+            
+            if (!teacherMap.has(teacher_id)) {
+                notFoundErrors.push({ index: i, message: 'Teacher not found.' });
+            }
+            if (!classMap.has(class_id)) {
+                notFoundErrors.push({ index: i, message: 'Class not found or inactive.' });
+            }
+            if (!subjectMap.has(subject_id)) {
+                notFoundErrors.push({ index: i, message: 'Subject not found.' });
+            }
+        }
+
+        if (notFoundErrors.length > 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Reference errors', 
+                errors: notFoundErrors 
+            });
+        }
+
+        const createdAssignments = [];
+        const duplicateErrors = [];
+
+        for (const assignmentData of assignments) {
+            try {
+                const assignment = new TeacherAssignment(assignmentData);
+                await assignment.save();
+                createdAssignments.push(assignment);
+            } catch (error) {
+                if (error.code === 11000) {
+                    duplicateErrors.push({
+                        teacher_id: assignmentData.teacher_id,
+                        class_id: assignmentData.class_id,
+                        subject_id: assignmentData.subject_id,
+                        message: 'This teacher is already assigned to this class and subject.'
+                    });
+                } else {
+                    throw error;
+                }
+            }
+        }
+
+        res.status(201).json({
+            success: true,
+            message: `Created ${createdAssignments.length} assignments${duplicateErrors.length > 0 ? ` (${duplicateErrors.length} duplicates skipped)` : ''}`,
+            data: {
+                created: createdAssignments.length,
+                duplicates: duplicateErrors.length,
+                duplicateErrors: duplicateErrors.length > 0 ? duplicateErrors : undefined
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER ASSIGNMENTS] Error bulk creating:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// ===================================================================
+// *** END OF TEACHER ASSIGNMENT ROUTES ***
+// ===================================================================
+// ===================================================================
+// *** QUESTION SET ROUTES ***
+// ===================================================================
+
+// ===================================================================
+// *** QUESTION SET ROUTES ***
+// ===================================================================
+
+app.get('/question-sets', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const { classId, subjectId } = req.query;
+        const query = { isActive: true };
+
+        if (classId) {
+            query.classId = new mongoose.Types.ObjectId(classId);
+        }
+        if (subjectId) {
+            query.subjectId = new mongoose.Types.ObjectId(subjectId);
+        }
+
+        // For teachers, only show question sets they have permission for
+        if (req.user.role === 'teacher') {
+            // Get teacher's active assignments
+            const teacherAssignments = await TeacherAssignment.find({
+                teacher_id: req.user.id,
+                isActive: true
+            });
+
+            // Build array of class-subject combinations the teacher is assigned to
+            const allowedCombinations = teacherAssignments.map(a => ({
+                classId: a.class_id,
+                subjectId: a.subject_id
+            }));
+
+            // Build OR conditions for assigned combinations
+            const assignmentConditions = allowedCombinations.map(c => ({
+                classId: c.classId,
+                subjectId: c.subjectId
+            }));
+
+            // Query for question sets: created by teacher OR assigned to teacher's class-subject combinations
+            const permissionQuery = {
+                ...query,
+                $or: [
+                    { teacherId: req.user.id },
+                    ...assignmentConditions
+                ]
+            };
+
+            // If no assignments, only show created by teacher
+            if (assignmentConditions.length === 0) {
+                permissionQuery.$or = [{ teacherId: req.user.id }];
+            }
+
+            const questionSets = await QuestionSet.find(permissionQuery)
+                .populate('classId', 'name')
+                .populate('subjectId', 'name')
+                .populate('teacherId', 'firstName lastName')
+                .sort({ createdAt: -1 });
+
+            return res.json({
+                success: true,
+                data: questionSets
+            });
+        }
+
+        // Admin sees all question sets
+        const questionSets = await QuestionSet.find(query)
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .populate('teacherId', 'firstName lastName')
+            .sort({ createdAt: -1 });
+
+        res.json({
+            success: true,
+            data: questionSets
+        });
+    } catch (error) {
+        console.error('Error fetching question sets:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.post('/question-sets', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const { title, classId, subjectId, questions, teacherId } = req.body;
+
+        if (!title || !classId || !subjectId || !questions || questions.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'Title, class, subject, and at least one question are required'
+            });
+        }
+
+        let teacherIdToAssign;
+        if (req.user.role === 'teacher') {
+            // Check if teacher has permission for this class-subject combination
+            const hasAssignment = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: classId,
+                subject_id: subjectId,
+                isActive: true
+            });
+
+            if (!hasAssignment) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not assigned to this class and subject combination.'
+                });
+            }
+            teacherIdToAssign = req.user.id;
+        } else if (req.user.role === 'admin') {
+            teacherIdToAssign = teacherId || req.user.id;
+
+            if (!teacherIdToAssign) {
+                const systemTeacher = await Teacher.findOne();
+                if (!systemTeacher) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'No teacher found in the system'
+                    });
+                }
+                teacherIdToAssign = systemTeacher._id;
+            }
+        } else {
+            return res.status(403).json({
+                success: false,
+                message: 'Unauthorized'
+            });
+        }
+
+        if (!mongoose.Types.ObjectId.isValid(teacherIdToAssign)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid teacher ID'
+            });
+        }
+
+        const questionSet = new QuestionSet({
+            title,
+            classId,
+            subjectId,
+            questions,
+            teacherId: teacherIdToAssign
+        });
+
+        await questionSet.save();
+        await questionSet.populate(['classId', 'subjectId', 'teacherId']);
+
+        res.status(201).json({
+            success: true,
+            data: questionSet
+        });
+    } catch (error) {
+        console.error('Error creating question set:', error);
+        res.status(500).json({
+            success: false,
+            message: error.message || 'Internal server error'
+        });
+    }
+});
+
+app.put('/question-sets/:id', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const questionSet = await QuestionSet.findById(req.params.id);
+        if (!questionSet) {
+            return res.status(404).json({ success: false, message: 'Question set not found' });
+        }
+
+        // Permission check for teachers
+        if (req.user.role === 'teacher') {
+            // Check if teacher is the creator
+            const isCreator = questionSet.teacherId.toString() === req.user.id;
+
+            // Check if teacher has assignment for this question set's class and subject
+            const hasAssignment = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: questionSet.classId,
+                subject_id: questionSet.subjectId,
+                isActive: true
+            });
+
+            if (!isCreator && !hasAssignment) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not authorized to update this question set. You must be the creator or have an active assignment for this class and subject.'
+                });
+            }
+        }
+
+        const { title, classId, subjectId, questions } = req.body;
+
+        // If teacher is changing classId or subjectId, verify they have permission for the new combination
+        if (req.user.role === 'teacher' && (classId || subjectId)) {
+            const newClassId = classId || questionSet.classId;
+            const newSubjectId = subjectId || questionSet.subjectId;
+
+            // Check if changing to a different class or subject
+            const isChangingClass = classId && classId.toString() !== questionSet.classId.toString();
+            const isChangingSubject = subjectId && subjectId.toString() !== questionSet.subjectId.toString();
+
+            if (isChangingClass || isChangingSubject) {
+                const hasNewAssignment = await TeacherAssignment.findOne({
+                    teacher_id: req.user.id,
+                    class_id: newClassId,
+                    subject_id: newSubjectId,
+                    isActive: true
+                });
+
+                const isNewCreator = questionSet.teacherId.toString() === req.user.id;
+
+                if (!isNewCreator && !hasNewAssignment) {
+                    return res.status(403).json({
+                        success: false,
+                        message: 'Access denied. You are not authorized to assign this question set to the specified class and subject combination.'
+                    });
+                }
+            }
+        }
+
+        const updateData = {};
+        if (title !== undefined) updateData.title = title;
+        if (classId !== undefined) updateData.classId = classId;
+        if (subjectId !== undefined) updateData.subjectId = subjectId;
+        if (questions !== undefined) updateData.questions = questions;
+
+        const updatedQuestionSet = await QuestionSet.findByIdAndUpdate(
+            req.params.id,
+            updateData,
+            { new: true, runValidators: true }
+        ).populate(['classId', 'subjectId', 'teacherId']);
+
+        res.json({
+            success: true,
+            message: 'Question set updated successfully',
+            data: updatedQuestionSet
+        });
+    } catch (error) {
+        console.error('Error updating question set:', error);
+        res.status(500).json({
+            success: false,
+            message: error.message || 'Internal server error'
+        });
+    }
+});
+
+app.delete('/question-sets/:id', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const questionSet = await QuestionSet.findById(req.params.id);
+        if (!questionSet) {
+            return res.status(404).json({ success: false, message: 'Question set not found' });
+        }
+
+        // Permission check for teachers
+        if (req.user.role === 'teacher') {
+            // Check if teacher is the creator
+            const isCreator = questionSet.teacherId.toString() === req.user.id;
+
+            // Check if teacher has assignment for this question set's class and subject
+            const hasAssignment = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: questionSet.classId,
+                subject_id: questionSet.subjectId,
+                isActive: true
+            });
+
+            if (!isCreator && !hasAssignment) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not authorized to delete this question set. You must be the creator or have an active assignment for this class and subject.'
+                });
+            }
+        }
+
+        await QuestionSet.findByIdAndDelete(req.params.id);
+        res.json({
+            success: true,
+            message: 'Question set deleted successfully'
+        });
+    } catch (error) {
+        console.error('Error deleting question set:', error);
+        res.status(500).json({
+            success: false,
+            message: error.message || 'Internal server error'
+        });
+    }
+});
+
+// ===================================================================
+// *** STUDENT SUBMISSION ROUTES ***
+// ===================================================================
+
+app.get('/student-submissions', authenticateToken, async (req, res) => {
+    try {
+        const submissions = await StudentSubmission.find()
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .populate('studentId', 'firstName lastName');
+        res.json({ success: true, data: submissions });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.post('/student-submissions', authenticateToken, async (req, res) => {
+    try {
+        const submission = new StudentSubmission(req.body);
+        await submission.save();
+        res.status(201).json({ success: true, data: submission });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.put('/student-submissions/:id', authenticateToken, async (req, res) => {
+    try {
+        const submission = await StudentSubmission.findByIdAndUpdate(req.params.id, req.body, { new: true });
+
+        if (!submission) {
+            return res.status(404).json({
+                success: false,
+                message: 'Submission not found'
+            });
+        }
+
+        res.json({ success: true, message: 'Submission updated successfully', data: submission });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+// ===================================================================
+// *** TEST ROUTES ***
+// ===================================================================
+
+// ===================================================================
+// *** TEST ROUTES ***
+// ===================================================================
+
+app.post('/tests', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const { title, classId, subjectId, duration, startDate, endDate, passMark, instructions, questions } = req.body;
+
+        // For teachers, verify they have assignment for this class-subject combination
+        if (req.user.role === 'teacher') {
+            const hasAssignment = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: classId,
+                subject_id: subjectId,
+                isActive: true
+            });
+
+            if (!hasAssignment) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not assigned to this class and subject combination.'
+                });
+            }
+        }
+
+        const testData = {
+            title,
+            classId,
+            subjectId,
+            duration,
+            startDate,
+            endDate,
+            passMark,
+            instructions,
+            questions,
+            createdBy: req.user.id
+        };
+
+        const test = new Test(testData);
+        await test.save();
+
+        await test.populate(['classId', 'subjectId', 'createdBy']);
+
+        res.status(201).json({
+            success: true,
+            message: 'Test created successfully',
+            data: test
+        });
+    } catch (error) {
+        console.error('Error creating test:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/tests', authenticateToken, async (req, res) => {
+    try {
+        const { classId, subjectId } = req.query;
+        const query = { isActive: true };
+
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+
+        const tests = await Test.find(query)
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .populate('createdBy', 'firstName lastName')
+            .sort({ createdAt: -1 });
+
+        res.json({ success: true, data: tests });
+    } catch (error) {
+        console.error('Error fetching tests:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error'
+        });
+    }
+});
+
+app.get('/tests/all', authenticateToken, async (req, res) => {
+    try {
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin or Teacher role required.' });
+        }
+
+        // For teachers, only show tests they have assignment for
+        if (req.user.role === 'teacher') {
+            const teacherAssignments = await TeacherAssignment.find({
+                teacher_id: req.user.id,
+                isActive: true
+            });
+
+            const allowedCombinations = teacherAssignments.map(a => ({
+                classId: a.class_id,
+                subjectId: a.subject_id
+            }));
+
+            const orConditions = allowedCombinations.map(c => ({
+                classId: c.classId,
+                subjectId: c.subjectId
+            }));
+
+            // Also include tests created by the teacher
+            const query = {
+                isActive: true,
+                $or: [
+                    { createdBy: req.user.id },
+                    ...orConditions
+                ]
+            };
+
+            // If no assignments, only show created by teacher
+            if (orConditions.length === 0) {
+                query.$or = [{ createdBy: req.user.id }];
+            }
+
+            const tests = await Test.find(query)
+                .populate('classId', 'name')
+                .populate('subjectId', 'name')
+                .populate('createdBy', 'firstName lastName')
+                .sort({ createdAt: -1 });
+
+            return res.json({
+                success: true,
+                data: tests
+            });
+        }
+
+        // Admin sees all tests
+        const tests = await Test.find({})
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .sort({ createdAt: -1 });
+
+        res.json({
+            success: true,
+            data: tests
+        });
+    } catch (error) {
+        console.error('Error fetching all tests:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/tests/teacher/:teacherId', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role === 'teacher' && req.user.id !== req.params.teacherId) {
+            return res.status(403).json({ success: false, message: 'Not authorized to view these tests' });
+        }
+
+        // Get teacher's assignments
+        const teacherAssignments = await TeacherAssignment.find({
+            teacher_id: req.params.teacherId,
+            isActive: true
+        });
+
+        const allowedCombinations = teacherAssignments.map(a => ({
+            classId: a.class_id,
+            subjectId: a.subject_id
+        }));
+
+        const orConditions = allowedCombinations.map(c => ({
+            classId: c.classId,
+            subjectId: c.subjectId
+        }));
+
+        // Query: created by teacher OR assigned to teacher's class-subject combinations
+        const query = {
+            isActive: true,
+            $or: [
+                { createdBy: req.params.teacherId },
+                ...orConditions
+            ]
+        };
+
+        // If no assignments, only show created by teacher
+        if (orConditions.length === 0) {
+            query.$or = [{ createdBy: req.params.teacherId }];
+        }
+
+        const tests = await Test.find(query)
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .sort({ createdAt: -1 });
+
+        res.json({
+            success: true,
+            data: tests
+        });
+    } catch (error) {
+        console.error('Error fetching tests:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/tests/:id', authenticateToken, async (req, res) => {
+    try {
+        const test = await Test.findById(req.params.id)
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .populate('createdBy', 'firstName lastName');
+
+        if (!test) {
+            return res.status(404).json({
+                success: false,
+                message: 'Test not found'
+            });
+        }
+
+        // For teachers, check if they have permission to view this test
+        if (req.user.role === 'teacher') {
+            const isAssigned = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: test.classId,
+                subject_id: test.subjectId,
+                isActive: true
+            });
+
+            const isCreator = test.createdBy && test.createdBy._id.toString() === req.user.id;
+
+            if (!isAssigned && !isCreator) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not assigned to this class and subject.'
+                });
+            }
+        }
+
+        res.json({
+            success: true,
+            data: test
+        });
+    } catch (error) {
+        console.error('Error fetching test:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** EDIT TEST - Updated with TeacherAssignment Check ***
+// ===================================================================
+app.put('/tests/:id', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const test = await Test.findById(req.params.id);
+        if (!test) {
+            return res.status(404).json({ success: false, message: 'Test not found' });
+        }
+
+        // --- UPDATED TEACHER AUTHORIZATION LOGIC ---
+        if (req.user.role === 'teacher') {
+            // Check if test has valid class and subject
+            if (!test.classId || !test.subjectId) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Test is missing class or subject data. Cannot verify access.'
+                });
+            }
+
+            // Check TeacherAssignment table
+            const isAssigned = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: test.classId,
+                subject_id: test.subjectId,
+                isActive: true
+            });
+
+            // Fallback: Check if they are the original creator
+            const isCreator = test.createdBy && test.createdBy.toString() === req.user.id;
+
+            if (!isAssigned && !isCreator) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not assigned to this class and subject.'
+                });
+            }
+
+            // If teacher is changing classId or subjectId, verify they have permission for the new combination
+            if (req.body.classId || req.body.subjectId) {
+                const newClassId = req.body.classId || test.classId;
+                const newSubjectId = req.body.subjectId || test.subjectId;
+
+                const isChangingClass = req.body.classId && req.body.classId.toString() !== test.classId.toString();
+                const isChangingSubject = req.body.subjectId && req.body.subjectId.toString() !== test.subjectId.toString();
+
+                if (isChangingClass || isChangingSubject) {
+                    const hasNewAssignment = await TeacherAssignment.findOne({
+                        teacher_id: req.user.id,
+                        class_id: newClassId,
+                        subject_id: newSubjectId,
+                        isActive: true
+                    });
+
+                    if (!hasNewAssignment && !isCreator) {
+                        return res.status(403).json({
+                            success: false,
+                            message: 'Access denied. You are not assigned to the new class and subject combination.'
+                        });
+                    }
+                }
+            }
+        }
+
+        const updatedTest = await Test.findByIdAndUpdate(
+            req.params.id,
+            req.body,
+            { new: true, runValidators: true }
+        ).populate(['classId', 'subjectId', 'createdBy']);
+
+        res.json({
+            success: true,
+            message: 'Test updated successfully',
+            data: updatedTest
+        });
+    } catch (error) {
+        console.error('Error updating test:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** DELETE TEST - Updated with TeacherAssignment Check ***
+// ===================================================================
+app.delete('/tests/:id', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const test = await Test.findById(req.params.id);
+        if (!test) {
+            return res.status(404).json({ success: false, message: 'Test not found' });
+        }
+
+        // --- UPDATED TEACHER AUTHORIZATION LOGIC ---
+        if (req.user.role === 'teacher') {
+            // Check if test has valid class and subject
+            if (!test.classId || !test.subjectId) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Test is missing class or subject data. Cannot verify access.'
+                });
+            }
+
+            // Check TeacherAssignment table
+            const isAssigned = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: test.classId,
+                subject_id: test.subjectId,
+                isActive: true
+            });
+
+            // Fallback: Check if they are the original creator
+            const isCreator = test.createdBy && test.createdBy.toString() === req.user.id;
+
+            if (!isAssigned && !isCreator) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not assigned to this class and subject.'
+                });
+            }
+        }
+
+        await Test.findByIdAndUpdate(req.params.id, { isActive: false });
+
+        console.log(`[DELETE TEST] Test "${test.title}" has been deleted by user ${req.user.id}`);
+
+        res.json({
+            success: true,
+            message: 'Test deleted successfully'
+        });
+    } catch (error) {
+        console.error('Error deleting test:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** PUBLISH RESULTS - Updated with TeacherAssignment Check ***
+// ===================================================================
+app.post('/tests/:testId/publish-results', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const testId = req.params.testId;
+        console.log(`[PUBLISH RESULTS] Request to publish results for test ID: ${testId}`);
+
+        const test = await Test.findById(testId)
+            .populate('classId', 'name')
+            .populate('subjectId', 'name');
+
+        if (!test) {
+            console.log(`[PUBLISH RESULTS] Test not found: ${testId}`);
+            return res.status(404).json({
+                success: false,
+                message: 'Test not found'
+            });
+        }
+
+        // --- UPDATED TEACHER AUTHORIZATION LOGIC ---
+        if (req.user.role === 'teacher') {
+            // Check if test has valid class and subject
+            if (!test.classId || !test.subjectId) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Test is missing class or subject data. Cannot verify access.'
+                });
+            }
+
+            // Check TeacherAssignment table
+            const isAssigned = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: test.classId._id,
+                subject_id: test.subjectId._id,
+                isActive: true
+            });
+
+            // Fallback: Check if they are the original creator
+            const isCreator = test.createdBy && test.createdBy.toString() === req.user.id;
+
+            if (!isAssigned && !isCreator) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not assigned to this class and subject.'
+                });
+            }
+        }
+
+        test.resultsPublished = true;
+        test.publishedAt = new Date();
+        await test.save();
+
+        console.log(`[PUBLISH RESULTS] Results for test "${test.title}" have been published by user ${req.user.id}`);
+
+        res.json({
+            success: true,
+            message: 'Test results have been published successfully. Students can now view their results.',
+            data: {
+                testId: test._id,
+                testTitle: test.title,
+                resultsPublished: test.resultsPublished,
+                publishedAt: test.publishedAt
+            }
+        });
+    } catch (error) {
+        console.error('[PUBLISH RESULTS] Error publishing test results:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** UNPUBLISH RESULTS - Updated with TeacherAssignment Check ***
+// ===================================================================
+app.post('/tests/:testId/unpublish-results', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const testId = req.params.testId;
+        console.log(`[UNPUBLISH RESULTS] Request to unpublish results for test ID: ${testId}`);
+
+        const test = await Test.findById(testId)
+            .populate('classId', 'name')
+            .populate('subjectId', 'name');
+
+        if (!test) {
+            console.log(`[UNPUBLISH RESULTS] Test not found: ${testId}`);
+            return res.status(404).json({
+                success: false,
+                message: 'Test not found'
+            });
+        }
+
+        // --- UPDATED TEACHER AUTHORIZATION LOGIC ---
+        if (req.user.role === 'teacher') {
+            // Check if test has valid class and subject
+            if (!test.classId || !test.subjectId) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Test is missing class or subject data. Cannot verify access.'
+                });
+            }
+
+            // Check TeacherAssignment table
+            const isAssigned = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: test.classId._id,
+                subject_id: test.subjectId._id,
+                isActive: true
+            });
+
+            // Fallback: Check if they are the original creator
+            const isCreator = test.createdBy && test.createdBy.toString() === req.user.id;
+
+            if (!isAssigned && !isCreator) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not assigned to this class and subject.'
+                });
+            }
+        }
+
+        test.resultsPublished = false;
+        test.publishedAt = undefined;
+        await test.save();
+
+        console.log(`[UNPUBLISH RESULTS] Results for test "${test.title}" have been unpublished by user ${req.user.id}`);
+
+        res.json({
+            success: true,
+            message: 'Test results have been unpublished successfully. Students can no longer view their results.',
+            data: {
+                testId: test._id,
+                testTitle: test.title,
+                resultsPublished: test.resultsPublished
+            }
+        });
+    } catch (error) {
+        console.error('[UNPUBLISH RESULTS] Error unpublishing test results:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** STUDENT TEST ROUTES ***
+// ===================================================================
+
+app.get('/student/tests', authenticateToken, async (req, res) => {
+    try {
+        console.log(`[STUDENT TESTS] Request from user ID: ${req.user.id}, Role: ${req.user.role}`);
+
+        if (req.user.role !== 'student') {
+            console.log(`[STUDENT TESTS] Access denied for role: ${req.user.role}`);
+            return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
+        }
+
+        const student = await Student.findById(req.user.id);
+        console.log(`[STUDENT TESTS] Found student:`, student ? student._id : 'null');
+
+        if (!student) {
+            console.log(`[STUDENT TESTS] Student not found for ID: ${req.user.id}`);
+            return res.status(404).json({ success: false, message: 'Student not found' });
+        }
+
+        if (!student.classId) {
+            console.log(`[STUDENT TESTS] Student ${student._id} is not assigned to a class.`);
+            return res.status(404).json({ success: false, message: 'Student class not found' });
+        }
+
+        const now = new Date();
+        const query = {
+            classId: student.classId,
+            isActive: true,
+            startDate: { $lte: now },
+            endDate: { $gte: now }
+        };
+        console.log(`[STUDENT TESTS] Querying for tests with:`, JSON.stringify(query, null, 2));
+
+        const tests = await Test.find(query)
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .select('-questions')
+            .sort({ startDate: 1 });
+
+        const processedTests = tests.map(test => {
+            const hasTakenTest = student.testResults.some(result => result.testId.toString() === test._id.toString());
+
+            return {
+                ...test.toObject(),
+                hasTakenTest,
+                canTake: !hasTakenTest
+            };
+        });
+
+        console.log(`[STUDENT TESTS] Found ${processedTests.length} tests for student ${student._id}.`);
+
+        res.json({
+            success: true,
+            data: processedTests
+        });
+    } catch (error) {
+        console.error('[STUDENT TESTS] Error fetching student tests:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/student/tests/:id', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'student') {
+            return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
+        }
+
+        const student = await Student.findById(req.user.id);
+        if (!student || !student.classId) {
+            return res.status(404).json({ success: false, message: 'Student class not found' });
+        }
+
+        const test = await Test.findById(req.params.id)
+            .populate('classId', 'name')
+            .populate('subjectId', 'name');
+
+        if (!test) {
+            return res.status(404).json({ success: false, message: 'Test not found' });
+        }
+
+        const now = new Date();
+        if (test.classId._id.toString() !== student.classId.toString() ||
+            !test.isActive ||
+            test.startDate > now ||
+            test.endDate < now) {
+            return res.status(403).json({ success: false, message: 'Test is not available' });
+        }
+
+        const hasTakenTest = student.testResults.some(result => result.testId === req.params.id);
+        if (hasTakenTest) {
+            return res.status(403).json({ success: false, message: 'You have already taken this test' });
+        }
+
+        if (!test.questions || test.questions.length === 0) {
+            console.log(`[STUDENT TEST DETAIL] Test ${test.title} has no questions. Looking for QuestionSet...`);
+
+            const questionSet = await QuestionSet.findOne({
+                classId: test.classId._id,
+                subjectId: test.subjectId._id,
+                isActive: true
+            });
+
+            if (questionSet && questionSet.questions && questionSet.questions.length > 0) {
+                console.log(`[STUDENT TEST DETAIL] Found QuestionSet "${questionSet.title}" with ${questionSet.questions.length} questions.`);
+
+                test.questions = questionSet.questions;
+                await test.save();
+
+                console.log(`[STUDENT TEST DETAIL] Added ${questionSet.questions.length} questions to test ${test.title}`);
+            } else {
+                console.log(`[STUDENT TEST DETAIL] No QuestionSet found for Class: ${test.classId.name}, Subject: ${test.subjectId.name}.`);
+
+                return res.status(403).json({
+                    success: false,
+                    message: 'This test has no questions available. Please contact your teacher.',
+                    details: {
+                        testId: test._id,
+                        testTitle: test.title,
+                        classId: test.classId._id,
+                        subjectId: test.subjectId._id,
+                        questionSetFound: !!questionSet
+                    }
+                });
+            }
+        }
+
+        res.json({
+            success: true,
+            data: test
+        });
+    } catch (error) {
+        console.error('Error fetching test:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.post('/student/tests/:id/submit', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'student') {
+            return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
+        }
+
+        const { answers } = req.body;
+
+        if (!answers || !Array.isArray(answers)) {
+            return res.status(400).json({ success: false, message: 'Answers are required' });
+        }
+
+        const student = await Student.findById(req.user.id).populate('classId');
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found' });
+        }
+
+        const test = await Test.findById(req.params.id);
+        if (!test) {
+            return res.status(404).json({ success: false, message: 'Test not found' });
+        }
+
+        const now = new Date();
+        if (test.classId.toString() !== student.classId._id.toString() ||
+            !test.isActive ||
+            test.startDate > now ||
+            test.endDate < now) {
+            return res.status(403).json({ success: false, message: 'Test is not available' });
+        }
+
+        const hasTakenTest = student.testResults.some(result => result.testId === req.params.id);
+        if (hasTakenTest) {
+            return res.status(403).json({ success: false, message: 'You have already taken this test' });
+        }
+
+        let score = 0;
+        const totalQuestions = test.questions.length;
+
+        for (let i = 0; i < test.questions.length; i++) {
+            if (answers[i] === test.questions[i].correctAnswer) {
+                score++;
+            }
+        }
+
+        const percentage = Math.round((score / totalQuestions) * 100);
+        const passed = percentage >= test.passMark;
+
+        const testResult = {
+            testId: test._id,
+            score,
+            totalQuestions,
+            percentage,
+            passed,
+            date: new Date()
+        };
+
+        student.testResults.push(testResult);
+        await student.save();
+
+        res.json({
+            success: true,
+            message: 'Test submitted successfully',
+            data: {
+                score,
+                totalQuestions,
+                percentage,
+                passed
+            }
+        });
+    } catch (error) {
+        console.error('Error submitting test:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/student/test-results', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'student') {
+            return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
+        }
+
+        const student = await Student.findById(req.user.id).select('testResults');
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found' });
+        }
+
+        if (student.testResults.length === 0) {
+            return res.json({ success: true, data: [] });
+        }
+
+        const studentTestIds = student.testResults.map(result => result.testId);
+
+        const publishedTests = await Test.find({
+            _id: { $in: studentTestIds },
+            resultsPublished: true
+        })
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .select('title duration passMark resultsPublished publishedAt');
+
+        const publishedTestData = new Map(
+            publishedTests.map(test => [test._id.toString(), test])
+        );
+
+        const detailedResults = student.testResults
+            .filter(result => publishedTestData.has(result.testId.toString()))
+            .map(result => {
+                return {
+                    ...result.toObject(),
+                    test: publishedTestData.get(result.testId.toString())
+                };
+            });
+
+        console.log(`[STUDENT RESULTS] Fetched ${detailedResults.length} published results for student ${req.user.id}.`);
+
+        res.json({
+            success: true,
+            data: detailedResults
+        });
+    } catch (error) {
+        console.error('Error fetching student test results:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/student/test-schedule', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'student') {
+            return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
+        }
+
+        const student = await Student.findById(req.user.id);
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found' });
+        }
+
+        if (!student.classId) {
+            return res.status(404).json({ success: false, message: 'Student class not found' });
+        }
+
+        const allTests = await Test.find({
+            classId: student.classId
+        })
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .sort({ startDate: 1 });
+
+        const now = new Date();
+        const processedTests = allTests.map(test => {
+            const startDate = new Date(test.startDate);
+            const endDate = new Date(test.endDate);
+
+            let status, statusClass, statusText;
+
+            if (now < startDate) {
+                status = 'upcoming';
+                statusClass = 'status-upcoming';
+                statusText = 'Upcoming';
+            } else if (now >= startDate && now <= endDate) {
+                status = 'active';
+                statusClass = 'status-active';
+                statusText = 'Available Now';
+            } else {
+                status = 'expired';
+                statusClass = 'status-expired';
+                statusText = 'Expired';
+            }
+
+            let timeRemaining;
+            if (now < startDate) {
+                const diff = startDate - now;
+                const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+                const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+                const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+
+                if (days > 0) {
+                    timeRemaining = `Starts in ${days} day${days > 1 ? 's' : ''}`;
+                } else if (hours > 0) {
+                    timeRemaining = `Starts in ${hours} hour${hours > 1 ? 's' : ''}`;
+                } else {
+                    timeRemaining = `Starts in ${minutes} minute${minutes > 1 ? 's' : ''}`;
+                }
+            } else if (now <= endDate) {
+                const diff = endDate - now;
+                const hours = Math.floor(diff / (1000 * 60 * 60));
+                const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+
+                if (hours > 0) {
+                    timeRemaining = `${hours} hour${hours > 1 ? 's' : ''} remaining`;
+                } else {
+                    timeRemaining = `${minutes} minute${minutes > 1 ? 's' : ''} remaining`;
+                }
+            } else {
+                const howLongAgo = now - endDate;
+                const days = Math.floor(howLongAgo / (1000 * 60 * 60 * 24));
+                const hours = Math.floor((howLongAgo % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+
+                if (days > 0) {
+                    timeRemaining = `Ended ${days} day${days > 1 ? 's' : ''} ago`;
+                } else if (hours > 0) {
+                    timeRemaining = `Ended ${hours} hour${hours > 1 ? 's' : ''} ago`;
+                } else {
+                    timeRemaining = 'Just ended';
+                }
+            }
+
+            const hasTakenTest = student.testResults.some(result => result.testId.toString() === test._id.toString());
+
+            return {
+                ...test.toObject(),
+                status,
+                statusClass,
+                statusText,
+                timeRemaining,
+                hasTakenTest,
+                canTake: status === 'active' && !hasTakenTest
+            };
+        });
+
+        res.json({
+            success: true,
+            data: processedTests
+        });
+    } catch (error) {
+        console.error('[STUDENT TEST SCHEDULE] Error fetching student test schedule:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/student/all-tests', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'student') {
+            return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
+        }
+
+        const student = await Student.findById(req.user.id);
+        if (!student || !student.classId) {
+            return res.status(404).json({ success: false, message: 'Student class not found' });
+        }
+
+        const tests = await Test.find({
+            classId: student.classId
+        })
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .sort({ startDate: 1 });
+
+        const now = new Date();
+        const processedTests = tests.map(test => {
+            const startDate = new Date(test.startDate);
+            const endDate = new Date(test.endDate);
+
+            let status;
+
+            if (now < startDate) {
+                status = 'upcoming';
+            } else if (now >= startDate && now <= endDate) {
+                status = 'active';
+            } else {
+                status = 'expired';
+            }
+
+            const hasTakenTest = student.testResults.some(result => result.testId.toString() === test._id.toString());
+
+            return {
+                ...test.toObject(),
+                status,
+                hasTakenTest
+            };
+        });
+
+        res.json({
+            success: true,
+            data: processedTests
+        });
+    } catch (error) {
+        console.error('[STUDENT ALL TESTS] Error fetching all student tests:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** TEST RESULTS ROUTES ***
+// ===================================================================
+
+app.post('/test-results', authenticateToken, async (req, res) => {
+    try {
+        const { studentId, testId, score, totalQuestions, percentage, timeTaken } = req.body;
+        const student = await Student.findById(studentId);
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found' });
+        }
+
+        student.testResults.push({ testId, score, totalQuestions, percentage, timeTaken });
+        await student.save();
+
+        res.json({ success: true, message: 'Test results saved successfully' });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+app.get('/test-results', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const { testId, classId, subjectId, studentId, page = 1, limit = 10 } = req.query;
+        const skip = (page - 1) * limit;
+
+        const query = {};
+
+        if (testId) query.testId = testId;
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (studentId) query.studentId = studentId;
+
+        const students = await Student.find({
+            'testResults': { $exists: true, $ne: [] }
+        })
+            .populate('classId', 'name level section')
+            .select('firstName lastName admissionNumber classId testResults');
+
+        let allResults = [];
+
+        students.forEach(student => {
+            student.testResults.forEach(result => {
+                let includeResult = true;
+
+                if (testId && result.testId.toString() !== testId) includeResult = false;
+
+                if (includeResult) {
+                    allResults.push({
+                        studentId: student._id,
+                        studentName: `${student.firstName} ${student.lastName}`,
+                        admissionNumber: student.admissionNumber,
+                        classId: student.classId._id,
+                        className: student.classId.name,
+                        classLevel: student.classId.level,
+                        ...result.toObject()
+                    });
+                }
+            });
+        });
+
+        const testIds = [...new Set(allResults.map(r => r.testId.toString()))];
+        const tests = await Test.find({ _id: { $in: testIds } })
+            .populate('subjectId', 'name code')
+            .populate('classId', 'name level section');
+
+        const testMap = {};
+        tests.forEach(test => {
+            testMap[test._id.toString()] = test;
+        });
+
+        let filteredResults = allResults.filter(result => {
+            const test = testMap[result.testId.toString()];
+            if (!test) return false;
+
+            if (classId && test.classId._id.toString() !== classId) return false;
+            if (subjectId && test.subjectId._id.toString() !== subjectId) return false;
+
+            result.testTitle = test.title;
+            result.subjectId = test.subjectId._id;
+            result.subjectName = test.subjectId.name;
+            result.subjectCode = test.subjectId.code;
+            result.testClassId = test.classId._id;
+            result.testClassName = test.classId.name;
+            result.testClassLevel = test.classId.level;
+            result.testStartDate = test.startDate;
+            result.testEndDate = test.endDate;
+            result.passMark = test.passMark;
+            result.resultsPublished = test.resultsPublished;
+
+            return true;
+        });
+
+        filteredResults.sort((a, b) => new Date(b.date) - new Date(a.date));
+
+        const total = filteredResults.length;
+        const paginatedResults = filteredResults.slice(skip, skip + parseInt(limit));
+
+        res.json({
+            success: true,
+            data: paginatedResults,
+            pagination: {
+                page: parseInt(page),
+                limit: parseInt(limit),
+                total,
+                pages: Math.ceil(total / limit)
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching test results:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/test-results/test/:testId', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const { testId } = req.params;
+
+        const test = await Test.findById(testId)
+            .populate('classId', 'name level section')
+            .populate('subjectId', 'name code')
+            .populate('createdBy', 'firstName lastName');
+
+        if (!test) {
+            return res.status(404).json({
+                success: false,
+                message: 'Test not found'
+            });
+        }
+
+        // --- FIXED TEACHER AUTHORIZATION LOGIC ---
+        if (req.user.role === 'teacher') {
+            // 1. Check if test has valid class and subject
+            if (!test.classId || !test.subjectId) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Test is missing class or subject data. Cannot verify access.'
+                });
+            }
+
+            // 2. Check TeacherAssignment table (Matches Frontend Logic!)
+            const isAssigned = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: test.classId._id,
+                subject_id: test.subjectId._id,
+                isActive: true
+            });
+
+            // 3. Fallback: Check if they are the original creator (createdBy might be null)
+            const isCreator = test.createdBy && test.createdBy._id.toString() === req.user.id;
+
+            if (!isAssigned && !isCreator) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not assigned to this class and subject.'
+                });
+            }
+        }
+
+        // --- FIXED NULL CHECK FOR classId ---
+        if (!test.classId) {
+            return res.status(400).json({
+                success: false,
+                message: 'This test is not assigned to a valid class.'
+            });
+        }
+
+        const students = await Student.find({ classId: test.classId._id })
+            .select('firstName lastName admissionNumber testResults');
+
+        const results = [];
+        let totalScore = 0;
+        let passedCount = 0;
+        let scores = [];
+
+        students.forEach(student => {
+            const result = student.testResults.find(r => r.testId.toString() === testId);
+
+            if (result) {
+                totalScore += result.percentage;
+                scores.push(result.percentage);
+                if (result.passed) passedCount++;
+
+                results.push({
+                    studentId: student._id,
+                    studentName: `${student.firstName} ${student.lastName}`,
+                    admissionNumber: student.admissionNumber,
+                    score: result.score,
+                    totalQuestions: result.totalQuestions,
+                    percentage: result.percentage,
+                    passed: result.passed,
+                    dateTaken: result.date,
+                    timeTaken: result.timeTaken
+                });
+            } else {
+                results.push({
+                    studentId: student._id,
+                    studentName: `${student.firstName} ${student.lastName}`,
+                    admissionNumber: student.admissionNumber,
+                    score: 0,
+                    totalQuestions: 0,
+                    percentage: 0,
+                    passed: false,
+                    dateTaken: null,
+                    timeTaken: 0,
+                    notTaken: true
+                });
+            }
+        });
+
+        const averageScore = scores.length > 0 ? totalScore / scores.length : 0;
+        const passRate = scores.length > 0 ? (passedCount / scores.length) * 100 : 0;
+        const highestScore = scores.length > 0 ? Math.max(...scores) : 0;
+        const lowestScore = scores.length > 0 ? Math.min(...scores) : 0;
+
+        const gradeDistribution = { A: 0, B: 0, C: 0, D: 0, F: 0 };
+        scores.forEach(score => {
+            if (score >= 90) gradeDistribution.A++;
+            else if (score >= 80) gradeDistribution.B++;
+            else if (score >= 70) gradeDistribution.C++;
+            else if (score >= 60) gradeDistribution.D++;
+            else gradeDistribution.F++;
+        });
+
+        res.json({
+            success: true,
+            data: {
+                test: {
+                    testId: test._id,
+                    title: test.title,
+                    class: test.classId,
+                    subject: test.subjectId,
+                    duration: test.duration,
+                    startDate: test.startDate,
+                    endDate: test.endDate,
+                    passMark: test.passMark,
+                    resultsPublished: test.resultsPublished,
+                    publishedAt: test.publishedAt,
+                    createdBy: test.createdBy
+                },
+                results,
+                statistics: {
+                    totalStudents: students.length,
+                    takenCount: scores.length,
+                    notTakenCount: students.length - scores.length,
+                    averageScore: Math.round(averageScore * 100) / 100,
+                    passRate: Math.round(passRate * 100) / 100,
+                    highestScore,
+                    lowestScore,
+                    gradeDistribution
+                }
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching test results for test:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/test-results/class/:classId', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const { classId } = req.params;
+        const { subjectId } = req.query;
+
+        const classData = await Class.findById(classId)
+            .populate('teacherId', 'firstName lastName')
+            .populate('subjects', 'name code');
+
+        if (!classData) {
+            return res.status(404).json({
+                success: false,
+                message: 'Class not found'
+            });
+        }
+
+        if (req.user.role === 'teacher' && classData.teacherId._id.toString() !== req.user.id) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. You can only view results for your own classes.'
+            });
+        }
+
+        const testQuery = { classId };
+        if (subjectId) testQuery.subjectId = subjectId;
+
+        const tests = await Test.find(testQuery)
+            .populate('subjectId', 'name code')
+            .sort({ startDate: -1 });
+
+        const students = await Student.find({ classId })
+            .select('firstName lastName admissionNumber testResults');
+
+        const studentResultsByTest = {};
+
+        tests.forEach(test => {
+            studentResultsByTest[test._id.toString()] = {
+                testId: test._id,
+                testTitle: test.title,
+                subjectId: test.subjectId._id,
+                subjectName: test.subjectId.name,
+                subjectCode: test.subjectId.code,
+                startDate: test.startDate,
+                endDate: test.endDate,
+                passMark: test.passMark,
+                resultsPublished: test.resultsPublished,
+                results: []
+            };
+        });
+
+        students.forEach(student => {
+            student.testResults.forEach(result => {
+                const testId = result.testId.toString();
+
+                if (studentResultsByTest[testId]) {
+                    studentResultsByTest[testId].results.push({
+                        studentId: student._id,
+                        studentName: `${student.firstName} ${student.lastName}`,
+                        admissionNumber: student.admissionNumber,
+                        score: result.score,
+                        totalQuestions: result.totalQuestions,
+                        percentage: result.percentage,
+                        passed: result.passed,
+                        dateTaken: result.date,
+                        timeTaken: result.timeTaken
+                    });
+                }
+            });
+        });
+
+        const resultsWithStats = Object.values(studentResultsByTest).map(testResult => {
+            const scores = testResult.results.map(r => r.percentage);
+            const passedCount = testResult.results.filter(r => r.passed).length;
+
+            return {
+                ...testResult,
+                statistics: {
+                    totalStudents: students.length,
+                    takenCount: scores.length,
+                    notTakenCount: students.length - scores.length,
+                    averageScore: scores.length > 0 ?
+                        Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 100) / 100 : 0,
+                    passRate: scores.length > 0 ?
+                        Math.round((passedCount / scores.length) * 100) / 100 : 0,
+                    highestScore: scores.length > 0 ? Math.max(...scores) : 0,
+                    lowestScore: scores.length > 0 ? Math.min(...scores) : 0
+                }
+            };
+        });
+
+        res.json({
+            success: true,
+            data: {
+                class: {
+                    classId: classData._id,
+                    name: classData.name,
+                    level: classData.level,
+                    section: classData.section,
+                    teacher: classData.teacherId,
+                    subjects: classData.subjects
+                },
+                testResults: resultsWithStats
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching test results for class:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/test-results/student/:studentId', authenticateToken, async (req, res) => {
+    try {
+        const { studentId } = req.params;
+
+        if (req.user.role === 'student' && req.user.id !== studentId) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. You can only view your own test results.'
+            });
+        }
+
+        const student = await Student.findById(studentId)
+            .populate('classId', 'name level section');
+
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found'
+            });
+        }
+
+        const testIds = student.testResults.map(r => r.testId);
+
+        const tests = await Test.find({ _id: { $in: testIds } })
+            .populate('subjectId', 'name code')
+            .populate('classId', 'name level section')
+            .populate('createdBy', 'firstName lastName');
+
+        const testMap = {};
+        tests.forEach(test => {
+            testMap[test._id.toString()] = test;
+        });
+
+        const results = student.testResults.map(result => {
+            const test = testMap[result.testId.toString()];
+
+            return {
+                testId: result.testId,
+                testTitle: test ? test.title : 'Unknown Test',
+                subjectId: test ? test.subjectId._id : null,
+                subjectName: test ? test.subjectId.name : 'Unknown Subject',
+                subjectCode: test ? test.subjectId.code : '',
+                classId: test ? test.classId._id : null,
+                className: test ? test.classId.name : 'Unknown Class',
+                classLevel: test ? test.classId.level : '',
+                testStartDate: test ? test.startDate : null,
+                testEndDate: test ? test.endDate : null,
+                passMark: test ? test.passMark : 0,
+                resultsPublished: test ? test.resultsPublished : false,
+                score: result.score,
+                totalQuestions: result.totalQuestions,
+                percentage: result.percentage,
+                passed: result.passed,
+                dateTaken: result.date,
+                timeTaken: result.timeTaken
+            };
+        });
+
+        results.sort((a, b) => new Date(b.dateTaken) - new Date(a.dateTaken));
+
+        const scores = results.map(r => r.percentage);
+        const passedCount = results.filter(r => r.passed).length;
+
+        const overallStats = {
+            totalTests: results.length,
+            averageScore: scores.length > 0 ?
+                Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 100) / 100 : 0,
+            passRate: scores.length > 0 ?
+                Math.round((passedCount / scores.length) * 100) / 100 : 0,
+            highestScore: scores.length > 0 ? Math.max(...scores) : 0,
+            lowestScore: scores.length > 0 ? Math.min(...scores) : 0
+        };
+
+        const resultsBySubject = {};
+        results.forEach(result => {
+            const subjectId = result.subjectId ? result.subjectId.toString() : 'unknown';
+
+            if (!resultsBySubject[subjectId]) {
+                resultsBySubject[subjectId] = {
+                    subjectId: result.subjectId,
+                    subjectName: result.subjectName,
+                    subjectCode: result.subjectCode,
+                    results: [],
+                    statistics: {
+                        totalTests: 0,
+                        averageScore: 0,
+                        passRate: 0,
+                        highestScore: 0,
+                        lowestScore: 0
+                    }
+                };
+            }
+
+            resultsBySubject[subjectId].results.push(result);
+        });
+
+        Object.keys(resultsBySubject).forEach(subjectId => {
+            const subject = resultsBySubject[subjectId];
+            const subjectScores = subject.results.map(r => r.percentage);
+            const subjectPassedCount = subject.results.filter(r => r.passed).length;
+
+            subject.statistics = {
+                totalTests: subject.results.length,
+                averageScore: subjectScores.length > 0 ?
+                    Math.round((subjectScores.reduce((a, b) => a + b, 0) / subjectScores.length) * 100) / 100 : 0,
+                passRate: subjectScores.length > 0 ?
+                    Math.round((subjectPassedCount / subjectScores.length) * 100) / 100 : 0,
+                highestScore: subjectScores.length > 0 ? Math.max(...subjectScores) : 0,
+                lowestScore: subjectScores.length > 0 ? Math.min(...subjectScores) : 0
+            };
+        });
+
+        res.json({
+            success: true,
+            data: {
+                student: {
+                    studentId: student._id,
+                    firstName: student.firstName,
+                    lastName: student.lastName,
+                    admissionNumber: student.admissionNumber,
+                    class: student.classId
+                },
+                results,
+                overallStats,
+                resultsBySubject: Object.values(resultsBySubject)
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching test results for student:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/test-results/export/:testId', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const { testId } = req.params;
+
+        const test = await Test.findById(testId)
+            .populate('classId', 'name level section')
+            .populate('subjectId', 'name code')
+            .populate('createdBy', 'firstName lastName');
+
+        if (!test) {
+            return res.status(404).json({
+                success: false,
+                message: 'Test not found'
+            });
+        }
+
+        if (req.user.role === 'teacher' && test.createdBy._id.toString() !== req.user.id) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. You can only export results for your own tests.'
+            });
+        }
+
+        const students = await Student.find({ classId: test.classId._id })
+            .select('firstName lastName admissionNumber testResults');
+
+        const results = [];
+
+        students.forEach(student => {
+            const result = student.testResults.find(r => r.testId.toString() === testId);
+
+            if (result) {
+                results.push({
+                    'Admission Number': student.admissionNumber,
+                    'Student Name': `${student.firstName} ${student.lastName}`,
+                    'Score': result.score,
+                    'Total Questions': result.totalQuestions,
+                    'Percentage': `${result.percentage}%`,
+                    'Passed': result.passed ? 'Yes' : 'No',
+                    'Date Taken': new Date(result.date).toLocaleDateString(),
+                    'Time Taken (minutes)': Math.round(result.timeTaken / 60)
+                });
+            } else {
+                results.push({
+                    'Admission Number': student.admissionNumber,
+                    'Student Name': `${student.firstName} ${student.lastName}`,
+                    'Score': 0,
+                    'Total Questions': 0,
+                    'Percentage': '0%',
+                    'Passed': 'No',
+                    'Date Taken': 'Not taken',
+                    'Time Taken (minutes)': 0
+                });
+            }
+        });
+
+        const csv = [
+            Object.keys(results[0]).join(','),
+            ...results.map(result => Object.values(result).map(value => `"${value}"`).join(','))
+        ].join('\n');
+
+        res.setHeader('Content-Type', 'text/csv');
+        res.setHeader('Content-Disposition', `attachment; filename="${test.title.replace(/[^a-z0-9]/gi, '_')}_results.csv"`);
+
+        res.send(csv);
+    } catch (error) {
+        console.error('Error exporting test results:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.delete('/test-results/:studentId/:testId', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const { studentId, testId } = req.params;
+
+        const test = await Test.findById(testId);
+
+        if (!test) {
+            return res.status(404).json({
+                success: false,
+                message: 'Test not found'
+            });
+        }
+
+        if (req.user.role === 'teacher' && test.createdBy.toString() !== req.user.id) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. You can only delete results for your own tests.'
+            });
+        }
+
+        const student = await Student.findById(studentId);
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found'
+            });
+        }
+
+        const testResultIndex = student.testResults.findIndex(
+            result => result.testId.toString() === testId
+        );
+
+        if (testResultIndex === -1) {
+            return res.status(404).json({
+                success: false,
+                message: 'Test result not found'
+            });
+        }
+
+        const removedResult = student.testResults.splice(testResultIndex, 1)[0];
+        await student.save();
+
+        res.json({
+            success: true,
+            message: 'Test result deleted successfully',
+            data: {
+                studentId: student._id,
+                testId: testId,
+                deletedResult: removedResult
+            }
+        });
+    } catch (error) {
+        console.error('Error deleting test result:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.delete('/test-results/student/:studentId/all', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const { studentId } = req.params;
+
+        console.log(`[DELETE ALL RESULTS] Attempting to delete all results for student ${studentId}`);
+
+        const student = await Student.findById(studentId);
+        if (!student) {
+            console.log(`[DELETE ALL RESULTS] Student not found: ${studentId}`);
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found'
+            });
+        }
+
+        const resultsCount = student.testResults.length;
+
+        if (resultsCount === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'No test results found for this student'
+            });
+        }
+
+        student.testResults = [];
+        await student.save();
+
+        console.log(`[DELETE ALL RESULTS] Successfully deleted ${resultsCount} results for student ${studentId}`);
+
+        res.json({
+            success: true,
+            message: `Successfully deleted ${resultsCount} test results for ${student.firstName} ${student.lastName}`,
+            data: {
+                studentId: student._id,
+                studentName: `${student.firstName} ${student.lastName}`,
+                admissionNumber: student.admissionNumber,
+                deletedCount: resultsCount
+            }
+        });
+    } catch (error) {
+        console.error('[DELETE ALL RESULTS] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.delete('/test-results/delete-all', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        console.log('[DELETE ALL TEST RESULTS] Attempting to delete all test results in the system');
+
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Admin role required.'
+            });
+        }
+
+        const students = await Student.find({});
+
+        if (students.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'No students found in the system'
+            });
+        }
+
+        let totalResultsToDelete = 0;
+        students.forEach(student => {
+            totalResultsToDelete += student.testResults.length;
+        });
+
+        if (totalResultsToDelete === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'No test results found in the system'
+            });
+        }
+
+        await Student.updateMany(
+            {},
+            { $set: { testResults: [] } }
+        );
+
+        console.log(`[DELETE ALL TEST RESULTS] Successfully deleted ${totalResultsToDelete} results from ${students.length} students`);
+
+        res.json({
+            success: true,
+            message: `Successfully deleted ${totalResultsToDelete} test results from the entire system`,
+            data: {
+                totalStudents: students.length,
+                deletedCount: totalResultsToDelete
+            }
+        });
+    } catch (error) {
+        console.error('[DELETE ALL TEST RESULTS] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** ADMIN UTILITY ROUTES ***
+// ===================================================================
+
+app.post('/admin/add-questionset-to-test', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { testId, questionSetId } = req.body;
+
+        if (!testId || !questionSetId) {
+            return res.status(400).json({ success: false, message: 'Test ID and QuestionSet ID are required' });
+        }
+
+        const test = await Test.findById(testId);
+        if (!test) {
+            return res.status(404).json({ success: false, message: 'Test not found' });
+        }
+
+        const questionSet = await QuestionSet.findById(questionSetId);
+        if (!questionSet) {
+            return res.status(404).json({ success: false, message: 'QuestionSet not found' });
+        }
+
+        if (test.classId.toString() !== questionSet.classId.toString() ||
+            test.subjectId.toString() !== questionSet.subjectId.toString()) {
+            return res.status(400).json({
+                success: false,
+                message: 'QuestionSet is not compatible with this Test. Class and Subject must match.'
+            });
+        }
+
+        test.questions = questionSet.questions;
+        await test.save();
+
+        console.log(`[ADD-QUESTIONSET-TO-TEST] Added ${questionSet.questions.length} questions from "${questionSet.title}" to test "${test.title}"`);
+
+        res.json({
+            success: true,
+            message: `Successfully added ${questionSet.questions.length} questions to the test`,
+            data: {
+                testId: test._id,
+                testTitle: test.title,
+                questionSetId: questionSet._id,
+                questionSetTitle: questionSet.title,
+                questionsCount: questionSet.questions.length
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADD-QUESTIONSET-TO-TEST] Error adding QuestionSet to Test:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.post('/admin/fix-all-tests', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const testsWithoutQuestions = await Test.find({
+            $or: [
+                { questions: { $exists: false } },
+                { questions: { $size: 0 } }
+            ]
+        }).populate(['classId', 'subjectId']);
+
+        if (testsWithoutQuestions.length === 0) {
+            return res.json({
+                success: true,
+                message: 'All tests already have questions',
+                data: {
+                    fixed: 0
+                }
+            });
+        }
+
+        let fixedCount = 0;
+
+        for (const test of testsWithoutQuestions) {
+            try {
+                const availableQuestions = await Question.find({
+                    classId: test.classId._id,
+                    subjectId: test.subjectId._id
+                });
+
+                if (availableQuestions.length > 0) {
+                    const selectedQuestions = availableQuestions
+                        .sort(() => 0.5 - Math.random())
+                        .slice(0, Math.min(10, availableQuestions.length))
+                        .map(q => ({
+                            questionText: q.questionText,
+                            options: q.options,
+                            correctAnswer: q.correctAnswer,
+                            difficulty: q.difficulty,
+                            explanation: q.explanation
+                        }));
+
+                    test.questions = selectedQuestions;
+                    await test.save();
+
+                    console.log(`[FIX-ALL-TESTS] Added ${selectedQuestions.length} questions to test ${test.title}`);
+                    fixedCount++;
+                } else {
+                    const sampleQuestions = [
+                        {
+                            questionText: `Sample question 1 for ${test.subjectId.name}`,
+                            options: ["Option A", "Option B", "Option C", "Option D"],
+                            correctAnswer: 0,
+                            difficulty: "easy",
+                            explanation: "This is a sample question explanation"
+                        },
+                        {
+                            questionText: `Sample question 2 for ${test.subjectId.name}`,
+                            options: ["Option A", "Option B", "Option C", "Option D"],
+                            correctAnswer: 1,
+                            difficulty: "medium",
+                            explanation: "This is a sample question explanation"
+                        },
+                        {
+                            questionText: `Sample question 3 for ${test.subjectId.name}`,
+                            options: ["Option A", "Option B", "Option C", "Option D"],
+                            correctAnswer: 2,
+                            difficulty: "hard",
+                            explanation: "This is a sample question explanation"
+                        }
+                    ];
+
+                    test.questions = sampleQuestions;
+                    await test.save();
+
+                    console.log(`[FIX-ALL-TESTS] Added ${sampleQuestions.length} sample questions to test ${test.title}`);
+                    fixedCount++;
+                }
+            } catch (error) {
+                console.error(`[FIX-ALL-TESTS] Error fixing test ${test.title}:`, error);
+            }
+        }
+
+        res.json({
+            success: true,
+            message: `Successfully fixed ${fixedCount} tests`,
+            data: {
+                total: testsWithoutQuestions.length,
+                fixed: fixedCount
+            }
+        });
+
+    } catch (error) {
+        console.error('[FIX-ALL-TESTS] Error fixing all tests:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.post('/admin/fix-science-test', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const scienceSubject = await Subject.findOne({ name: 'Science' });
+        if (!scienceSubject) {
+            const newScienceSubject = new Subject({
+                name: 'Science',
+                code: 'SCI',
+                classLevel: 'All',
+                description: 'Science questions for various topics'
+            });
+            await newScienceSubject.save();
+            console.log('[FIX-SCIENCE-TEST] Created Science subject');
+        }
+
+        const scienceTests = await Test.find({ subjectId: scienceSubject._id });
+
+        if (scienceTests.length === 0) {
+            return res.status(404).json({ success: false, message: 'No Science tests found' });
+        }
+
+        const teacher = await Teacher.findOne();
+
+        const existingQuestions = await Question.find({ subjectId: scienceSubject._id });
+
+        if (existingQuestions.length === 0) {
+            const scienceQuestions = [
+                {
+                    classId: scienceTests[0].classId,
+                    subjectId: scienceSubject._id,
+                    questionText: "What is the chemical symbol for water?",
+                    options: ["H2O", "CO2", "O2", "H2"],
+                    correctAnswer: 0,
+                    difficulty: "easy",
+                    teacherId: teacher ? teacher._id : null,
+                    explanation: "Water is composed of two hydrogen atoms and one oxygen atom, giving it the chemical formula H2O."
+                },
+                {
+                    classId: scienceTests[0].classId,
+                    subjectId: scienceSubject._id,
+                    questionText: "Which of the following is a renewable source of energy?",
+                    options: ["Coal", "Natural Gas", "Solar Power", "Oil"],
+                    correctAnswer: 2,
+                    difficulty: "medium",
+                    teacherId: teacher ? teacher._id : null,
+                    explanation: "Solar power is a renewable energy source because it is derived from the sun's radiation."
+                },
+                {
+                    classId: scienceTests[0].classId,
+                    subjectId: scienceSubject._id,
+                    questionText: "What is the process by which plants make their own food called?",
+                    options: ["Respiration", "Photosynthesis", "Digestion", "Circulation"],
+                    correctAnswer: 1,
+                    difficulty: "easy",
+                    teacherId: teacher ? teacher._id : null,
+                    explanation: "Photosynthesis is the process by which green plants use sunlight, water, and carbon dioxide to create their own food."
+                },
+                {
+                    classId: scienceTests[0].classId,
+                    subjectId: scienceSubject._id,
+                    questionText: "Which planet is known as the Red Planet?",
+                    options: ["Venus", "Mars", "Jupiter", "Saturn"],
+                    correctAnswer: 1,
+                    difficulty: "easy",
+                    teacherId: teacher ? teacher._id : null,
+                    explanation: "Mars is known as the Red Planet because of its reddish appearance due to iron oxide on its surface."
+                },
+                {
+                    classId: scienceTests[0].classId,
+                    subjectId: scienceSubject._id,
+                    questionText: "What is the force that opposes motion between two surfaces in contact called?",
+                    options: ["Gravity", "Friction", "Magnetism", "Inertia"],
+                    correctAnswer: 1,
+                    difficulty: "medium",
+                    teacherId: teacher ? teacher._id : null,
+                    explanation: "Friction is the force that opposes motion between two surfaces in contact."
+                }
+            ];
+
+            const createdQuestions = [];
+            for (const questionData of scienceQuestions) {
+                const question = new Question(questionData);
+                await question.save();
+                createdQuestions.push(question._id);
+            }
+
+            console.log(`[FIX-SCIENCE-TEST] Created ${createdQuestions.length} Science questions`);
+        }
+
+        const updatedTests = [];
+        for (const test of scienceTests) {
+            const availableQuestions = await Question.find({ subjectId: scienceSubject._id });
+
+            if (availableQuestions.length > 0) {
+                const questionsToAdd = availableQuestions.slice(0, 10);
+                const questionIdsToAdd = questionsToAdd.map(q => q._id);
+
+                const updatedTest = await Test.findByIdAndUpdate(
+                    test._id,
+                    {
+                        $push: { questions: { $each: questionIdsToAdd } },
+                        updatedAt: new Date()
+                    },
+                    { new: true, runValidators: true }
+                ).populate(['classId', 'subjectId', 'questions']);
+
+                updatedTests.push(updatedTest);
+                console.log(`[FIX-SCIENCE-TEST] Added ${questionIdsToAdd.length} questions to test ${test.title}`);
+            }
+        }
+
+        res.json({
+            success: true,
+            message: `Successfully fixed Science tests`,
+            data: {
+                testsUpdated: updatedTests.length,
+                questionsCreated: existingQuestions.length === 0 ? 5 : 0,
+                totalQuestions: updatedTests.reduce((sum, test) => sum + test.questions.length, 0)
+            }
+        });
+
+    } catch (error) {
+        console.error('[FIX-SCIENCE-TEST] Error fixing Science test:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.post('/admin/fix-test-dates', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const now = new Date();
+
+        const futureTests = await Test.find({
+            isActive: true,
+            startDate: { $gt: now }
+        });
+
+        if (futureTests.length === 0) {
+            return res.json({
+                success: true,
+                message: 'No tests with future dates found. All tests are correctly configured.',
+                data: {
+                    checked: 0,
+                    updated: 0
+                }
+            });
+        }
+
+        const bulkOps = futureTests.map(test => ({
+            updateOne: {
+                filter: { _id: test._id },
+                update: { $set: { startDate: now, updatedAt: now } }
+            }
+        }));
+
+        const result = await Test.bulkWrite(bulkOps);
+
+        console.log(`[FIX-TEST-DATES] Checked and updated ${result.modifiedCount} tests.`);
+
+        res.json({
+            success: true,
+            message: `Successfully updated ${result.modifiedCount} tests to start today.`,
+            data: {
+                checked: futureTests.length,
+                updated: result.modifiedCount,
+                updatedTestTitles: futureTests.map(t => t.title)
+            }
+        });
+
+    } catch (error) {
+        console.error('[FIX-TEST-DATES] Error fixing test dates:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.post('/admin/extend-test-dates', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { testId, daysToExtend = 7 } = req.body;
+
+        if (!testId) {
+            return res.status(400).json({ success: false, message: 'Test ID is required' });
+        }
+
+        const test = await Test.findById(testId);
+        if (!test) {
+            return res.status(404).json({ success: false, message: 'Test not found' });
+        }
+
+        const currentEndDate = new Date(test.endDate);
+        const newEndDate = new Date(currentEndDate);
+        newEndDate.setDate(newEndDate.getDate() + daysToExtend);
+
+        const currentStartDate = new Date(test.startDate);
+        const now = new Date();
+        let newStartDate = currentStartDate;
+
+        if (currentStartDate > now) {
+            newStartDate = new Date();
+            newStartDate.setDate(newStartDate.getDate() + 1);
+            newStartDate.setHours(9, 0, 0, 0);
+        }
+
+        const updatedTest = await Test.findByIdAndUpdate(
+            testId,
+            {
+                startDate: newStartDate,
+                endDate: newEndDate,
+                updatedAt: new Date()
+            },
+            { new: true, runValidators: true }
+        ).populate(['classId', 'subjectId']);
+
+        console.log(`[EXTEND-TEST-DATES] Extended test ${test.title}`);
+
+        res.json({
+            success: true,
+            message: `Test dates extended by ${daysToExtend} days`,
+            data: updatedTest
+        });
+
+    } catch (error) {
+        console.error('[EXTEND-TEST-DATES] Error extending test dates:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.post('/admin/extend-all-tests', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { daysToExtend = 7 } = req.body;
+        const now = new Date();
+
+        const expiredTests = await Test.find({
+            endDate: { $lt: now }
+        });
+
+        if (expiredTests.length === 0) {
+            return res.json({
+                success: true,
+                message: 'No expired tests found',
+                data: {
+                    updated: 0
+                }
+            });
+        }
+
+        const bulkOps = expiredTests.map(test => {
+            const currentEndDate = new Date(test.endDate);
+            const newEndDate = new Date(currentEndDate);
+            newEndDate.setDate(newEndDate.getDate() + daysToExtend);
+
+            const currentStartDate = new Date(test.startDate);
+            let newStartDate = currentStartDate;
+
+            if (currentStartDate > now) {
+                newStartDate = new Date();
+                newStartDate.setDate(newStartDate.getDate() + 1);
+                newStartDate.setHours(9, 0, 0, 0);
+            } else {
+                newStartDate = new Date();
+                newStartDate.setHours(9, 0, 0, 0);
+            }
+
+            return {
+                updateOne: {
+                    filter: { _id: test._id },
+                    update: {
+                        startDate: newStartDate,
+                        endDate: newEndDate,
+                        updatedAt: new Date()
+                    }
+                }
+            };
+        });
+
+        const result = await Test.bulkWrite(bulkOps);
+
+        console.log(`[EXTEND-ALL-TESTS] Extended ${result.modifiedCount} tests by ${daysToExtend} days`);
+
+        res.json({
+            success: true,
+            message: `Successfully extended ${result.modifiedCount} tests by ${daysToExtend} days`,
+            data: {
+                updated: result.modifiedCount,
+                extendedTestTitles: expiredTests.map(t => t.title)
+            }
+        });
+
+    } catch (error) {
+        console.error('[EXTEND-ALL-TESTS] Error extending all tests:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.post('/student/tests/:testId/add-questions', authenticateToken, async (req, res) => {
+    try {
+        const { questions } = req.body;
+
+        if (!questions || !Array.isArray(questions) || questions.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'A valid array of questions must be provided in the request body.'
+            });
+        }
+
+        const test = await Test.findById(req.params.testId);
+
+        if (!test) {
+            return res.status(404).json({
+                success: false,
+                message: 'Test not found.'
+            });
+        }
+
+        test.questions.push(...questions);
+
+        await test.save();
+
+        console.log(`[STUDENT ADD-QUESTIONS] Added ${questions.length} questions to test ${test.title}`);
+
+        res.status(200).json({
+            success: true,
+            message: 'Questions added successfully.',
+            data: test
+        });
+
+    } catch (error) {
+        console.error('[STUDENT ADD-QUESTIONS] Error adding questions to test:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Server Error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/diagnose/test-questions/:testId', authenticateToken, async (req, res) => {
+    try {
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin or Teacher role required.' });
+        }
+
+        const testId = req.params.testId;
+
+        const test = await Test.findById(testId).populate('questions');
+
+        if (!test) {
+            return res.status(404).json({ success: false, message: 'Test not found' });
+        }
+
+        const availableQuestions = await Question.find({
+            classId: test.classId,
+            subjectId: test.subjectId
+        });
+
+        const unlinkedQuestions = availableQuestions.filter(q =>
+            !test.questions.some(tq => tq._id.toString() === q._id.toString())
+        );
+
+        const diagnosis = {
+            testId: test._id,
+            testTitle: test.title,
+            linkedQuestionsCount: test.questions.length,
+            availableQuestionsCount: availableQuestions.length,
+            unlinkedQuestionsCount: unlinkedQuestions.length,
+            classId: test.classId,
+            subjectId: test.subjectId,
+            unlinkedQuestions: unlinkedQuestions.map(q => ({
+                id: q._id,
+                questionText: q.questionText.substring(0, 100) + '...'
+            }))
+        };
+
+        console.log(`[DIAGNOSE-TEST-QUESTIONS] Diagnosis for test ${test.title}:`, diagnosis);
+
+        res.json({
+            success: true,
+            message: 'Diagnosis complete',
+            data: diagnosis
+        });
+
+    } catch (error) {
+        console.error('[DIAGNOSE-TEST-QUESTIONS] Error diagnosing test questions:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+app.get('/diagnose/student-tests', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'student' || process.env.NODE_ENV === 'production') {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const studentId = req.user.id;
+        console.log(`[DIAGNOSIS] Starting diagnosis for student ID: ${studentId}`);
+
+        const student = await Student.findById(studentId);
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found.' });
+        }
+        console.log(`[DIAGNOSIS] Student found: ${student.firstName} ${student.lastName}, ClassID: ${student.classId || 'NULL'}`);
+
+        let studentClass = null;
+        if (student.classId) {
+            studentClass = await Class.findById(student.classId);
+            console.log(`[DIAGNOSIS] Student's class found: ${studentClass ? studentClass.name : 'NULL'}`);
+        } else {
+            console.log(`[DIAGNOSIS] Student is NOT assigned to any class.`);
+        }
+
+        const now = new Date();
+        const potentialTests = await Test.find({
+            isActive: true,
+            startDate: { $lte: now },
+            endDate: { $gte: now }
+        }).populate('classId subjectId createdBy');
+
+        console.log(`[DIAGNOSIS] Found ${potentialTests.length} active tests in the date range.`);
+
+        const analysis = {
+            studentId: student._id,
+            studentName: `${student.firstName} ${student.lastName}`,
+            studentClassId: student.classId,
+            studentClassName: studentClass ? studentClass.name : 'Not Assigned',
+            totalActiveTests: potentialTests.length,
+            matchingTests: [],
+            nonMatchingTests: []
+        };
+
+        for (const test of potentialTests) {
+            if (test.classId && student.classId && test.classId._id.toString() === student.classId.toString()) {
+                analysis.matchingTests.push({
+                    testId: test._id,
+                    testTitle: test.title,
+                    classId: test.classId._id,
+                    className: test.classId.name
+                });
+            } else {
+                analysis.nonMatchingTests.push({
+                    testId: test._id,
+                    testTitle: test.title,
+                    testClassId: test.classId ? test.classId._id : 'NULL',
+                    testClassName: test.classId ? test.classId.name : 'No Class Assigned'
+                });
+            }
+        }
+
+        console.log(`[DIAGNOSIS] Analysis Complete. Matching: ${analysis.matchingTests.length}, Non-Matching: ${analysis.nonMatchingTests.length}`);
+
+        res.json({
+            success: true,
+            message: 'Diagnosis complete.',
+            data: analysis
+        });
+
+    } catch (error) {
+        console.error('[DIAGNOSIS] Error during diagnosis:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// ===================================================================
+// *** ANALYTICS ROUTES ***
+// ===================================================================
+
+app.get('/api/classes/results', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        console.log('[CLASSES RESULTS] Fetching classes with results');
+
+        const classes = await Class.find({ isActive: true })
+            .populate({
+                path: 'subjects',
+                select: 'name code',
+                match: { isActive: true }
+            })
+            .populate({
+                path: 'students',
+                select: 'firstName lastName admissionNumber testResults',
+                match: { isActive: true }
+            })
+            .sort({ name: 1, section: 1 });
+
+        const classIds = classes.map(c => c._id);
+        const tests = await Test.find({
+            classId: { $in: classIds },
+            isActive: true
+                    }).populate('subjectId', 'name code');
+
+        const testsByClassAndSubject = {};
+        tests.forEach(test => {
+            const classId = test.classId.toString();
+            const subjectId = test.subjectId._id.toString();
+
+            if (!testsByClassAndSubject[classId]) {
+                testsByClassAndSubject[classId] = {};
+            }
+
+            if (!testsByClassAndSubject[classId][subjectId]) {
+                testsByClassAndSubject[classId][subjectId] = [];
+            }
+
+            testsByClassAndSubject[classId][subjectId].push(test);
+        });
+
+        const results = await Promise.all(classes.map(async (classData) => {
+            const classResult = {
+                classId: classData._id,
+                className: classData.name,
+                classLevel: classData.level,
+                section: classData.section,
+                totalStudents: classData.students.length,
+                subjects: []
+            };
+
+            for (const subject of classData.subjects) {
+                const subjectId = subject._id.toString();
+                const classId = classData._id.toString();
+
+                const classSubjectTests = testsByClassAndSubject[classId]?.[subjectId] || [];
+                const testIds = classSubjectTests.map(t => t._id);
+
+                const subjectResult = {
+                    subjectId: subject._id,
+                    subjectName: subject.name,
+                    subjectCode: subject.code,
+                    results: {
+                        totalStudents: classData.students.length,
+                        totalTestsTaken: 0,
+                        averageScore: 0,
+                        passRate: 0,
+                        highestScore: 0,
+                        lowestScore: 100,
+                        gradeDistribution: { A: 0, B: 0, C: 0, D: 0, F: 0 }
+                    },
+                    students: []
+                };
+
+                let scores = [];
+                let totalTestsTaken = 0;
+                let passedCount = 0;
+
+                for (const student of classData.students) {
+                    const studentTests = student.testResults.filter(result =>
+                        testIds.includes(result.testId)
+                    );
+
+                    if (studentTests.length > 0) {
+                        const studentAverage = studentTests.reduce((sum, test) =>
+                            sum + test.percentage, 0) / studentTests.length;
+
+                        scores.push(studentAverage);
+                        totalTestsTaken += studentTests.length;
+                        passedCount += studentTests.filter(t => t.passed).length;
+
+                        let grade = 'F';
+                        if (studentAverage >= 90) grade = 'A';
+                        else if (studentAverage >= 80) grade = 'B';
+                        else if (studentAverage >= 70) grade = 'C';
+                        else if (studentAverage >= 60) grade = 'D';
+
+                        subjectResult.results.gradeDistribution[grade]++;
+
+                        subjectResult.students.push({
+                            studentId: student._id,
+                            name: `${student.firstName} ${student.lastName}`,
+                            admissionNumber: student.admissionNumber,
+                            averageScore: Math.round(studentAverage * 100) / 100,
+                            passed: studentAverage >= (classSubjectTests[0]?.passMark || 60),
+                            testsTaken: studentTests.length
+                        });
+                    }
+                }
+
+                if (scores.length > 0) {
+                    subjectResult.results = {
+                        ...subjectResult.results,
+                        totalTestsTaken,
+                        averageScore: Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 100) / 100,
+                        passRate: Math.round((passedCount / totalTestsTaken) * 100),
+                        highestScore: Math.max(...scores),
+                        lowestScore: Math.min(...scores)
+                    };
+                }
+
+                classResult.subjects.push(subjectResult);
+            }
+
+            return classResult;
+        }));
+
+        console.log(`[CLASSES RESULTS] Returning results for ${results.length} classes`);
+        res.json({
+            success: true,
+            data: results
+        });
+    } catch (error) {
+        console.error('[CLASSES RESULTS] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// Get detailed results for a specific class and subject
+app.get('/api/classes/:classId/subjects/:subjectId/results', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+    try {
+        const { classId, subjectId } = req.params;
+
+        console.log(`[CLASS SUBJECT RESULTS] Fetching results for class ${classId} and subject ${subjectId}`);
+
+        const classData = await Class.findById(classId)
+            .populate('students', 'firstName lastName admissionNumber testResults')
+            .populate('teacherId', 'firstName lastName');
+
+        if (!classData) {
+            return res.status(404).json({
+                success: false,
+                message: 'Class not found'
+            });
+        }
+
+        const subject = await Subject.findById(subjectId);
+        if (!subject) {
+            return res.status(404).json({
+                success: false,
+                message: 'Subject not found'
+            });
+        }
+
+        const tests = await Test.find({
+            classId: classId,
+            subjectId: subjectId,
+            isActive: true
+        }).sort({ startDate: -1 });
+
+        const testIds = tests.map(test => test._id);
+
+        const detailedResults = {
+            classInfo: {
+                classId: classData._id,
+                className: classData.name,
+                classLevel: classData.level,
+                section: classData.section,
+                teacher: classData.teacherId
+            },
+            subjectInfo: {
+                subjectId: subject._id,
+                subjectName: subject.name,
+                subjectCode: subject.code
+            },
+            tests: [],
+            summary: {
+                totalStudents: classData.students.length,
+                totalTests: tests.length,
+                totalTestsTaken: 0,
+                averageScore: 0,
+                passRate: 0,
+                highestScore: 0,
+                lowestScore: 100,
+                gradeDistribution: { A: 0, B: 0, C: 0, D: 0, F: 0 }
+            },
+            studentResults: []
+        };
+
+        let allScores = [];
+        let totalTestsTaken = 0;
+        let passedCount = 0;
+
+        for (const test of tests) {
+            const testResult = {
+                testId: test._id,
+                testTitle: test.title,
+                startDate: test.startDate,
+                endDate: test.endDate,
+                duration: test.duration,
+                passMark: test.passMark,
+                results: {
+                    totalTaken: 0,
+                    averageScore: 0,
+                    passRate: 0,
+                    highestScore: 0,
+                    lowestScore: 100
+                },
+                studentScores: []
+            };
+
+            let testScores = [];
+            let testTakenCount = 0;
+            let testPassedCount = 0;
+
+            classData.students.forEach(student => {
+                const studentTestResult = student.testResults.find(
+                    result => result.testId.toString() === test._id.toString()
+                );
+
+                if (studentTestResult) {
+                    testScores.push(studentTestResult.percentage);
+                    testTakenCount++;
+                    totalTestsTaken++;
+                    if (studentTestResult.passed) {
+                        testPassedCount++;
+                        passedCount++;
+                    }
+
+                    testResult.studentScores.push({
+                        studentId: student._id,
+                        studentName: `${student.firstName} ${student.lastName}`,
+                        admissionNumber: student.admissionNumber,
+                        score: studentTestResult.score,
+                        percentage: studentTestResult.percentage,
+                        passed: studentTestResult.passed,
+                        dateTaken: studentTestResult.date
+                    });
+
+                    if (studentTestResult.percentage >= 90) detailedResults.summary.gradeDistribution.A++;
+                    else if (studentTestResult.percentage >= 80) detailedResults.summary.gradeDistribution.B++;
+                    else if (studentTestResult.percentage >= 70) detailedResults.summary.gradeDistribution.C++;
+                    else if (studentTestResult.percentage >= 60) detailedResults.summary.gradeDistribution.D++;
+                    else detailedResults.summary.gradeDistribution.F++;
+                }
+            });
+
+            if (testScores.length > 0) {
+                testResult.results = {
+                    totalTaken: testTakenCount,
+                    averageScore: Math.round((testScores.reduce((a, b) => a + b, 0) / testScores.length) * 100) / 100,
+                    passRate: Math.round((testPassedCount / testTakenCount) * 100),
+                    highestScore: Math.max(...testScores),
+                    lowestScore: Math.min(...testScores)
+                };
+            }
+
+            detailedResults.tests.push(testResult);
+            allScores = allScores.concat(testScores);
+        }
+
+        if (allScores.length > 0) {
+            detailedResults.summary = {
+                ...detailedResults.summary,
+                totalTestsTaken,
+                averageScore: Math.round((allScores.reduce((a, b) => a + b, 0) / allScores.length) * 100) / 100,
+                passRate: Math.round((passedCount / totalTestsTaken) * 100),
+                highestScore: Math.max(...allScores),
+                lowestScore: Math.min(...allScores)
+            };
+        }
+
+        console.log(`[CLASS SUBJECT RESULTS] Returning detailed results for class ${classId} and subject ${subjectId}`);
+        res.json({
+            success: true,
+            data: detailedResults
+        });
+    } catch (error) {
+        console.error('[CLASS SUBJECT RESULTS] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// Get student performance across all subjects
+app.get('/api/students/:studentId/performance', authenticateToken, async (req, res) => {
+    try {
+        const { studentId } = req.params;
+
+        console.log(`[STUDENT PERFORMANCE] Fetching performance for student ${studentId}`);
+
+        if (req.user.role === 'student' && req.user.id !== studentId) {
+            return res.status(403).json({ success: false, message: 'Access denied' });
+        }
+
+        const student = await Student.findById(studentId)
+            .populate('classId', 'name level section')
+            .populate('testResults.testId', 'title subjectId duration passMark');
+
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found'
+            });
+        }
+
+        const subjectPerformance = {};
+
+        student.testResults.forEach(result => {
+            if (result.testId && result.testId.subjectId) {
+                const subjectId = result.testId.subjectId._id.toString();
+                const subjectName = result.testId.subjectId.name;
+
+                if (!subjectPerformance[subjectId]) {
+                    subjectPerformance[subjectId] = {
+                        subjectId: result.testId.subjectId._id,
+                        subjectName: subjectName,
+                        tests: [],
+                        summary: {
+                            totalTests: 0,
+                            averageScore: 0,
+                            passRate: 0,
+                            highestScore: 0,
+                            lowestScore: 100
+                        }
+                    };
+                }
+
+                subjectPerformance[subjectId].tests.push({
+                    testId: result.testId._id,
+                    testTitle: result.testId.title,
+                    dateTaken: result.date,
+                    score: result.score,
+                    totalQuestions: result.totalQuestions,
+                    percentage: result.percentage,
+                    passed: result.passed
+                });
+            }
+        });
+
+        Object.keys(subjectPerformance).forEach(subjectId => {
+            const subject = subjectPerformance[subjectId];
+            const scores = subject.tests.map(t => t.percentage);
+            const passedCount = subject.tests.filter(t => t.passed).length;
+
+            subject.summary = {
+                totalTests: subject.tests.length,
+                averageScore: scores.length > 0 ? Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 100) / 100 : 0,
+                passRate: scores.length > 0 ? Math.round((passedCount / scores.length) * 100) : 0,
+                highestScore: scores.length > 0 ? Math.max(...scores) : 0,
+                lowestScore: scores.length > 0 ? Math.min(...scores) : 100
+            };
+        });
+
+        const performanceArray = Object.values(subjectPerformance);
+
+        console.log(`[STUDENT PERFORMANCE] Returning performance for student ${studentId}`);
+        res.json({
+            success: true,
+            data: {
+                student: {
+                    studentId: student._id,
+                    firstName: student.firstName,
+                    lastName: student.lastName,
+                    admissionNumber: student.admissionNumber,
+                    class: student.classId
+                },
+                subjectPerformance: performanceArray,
+                overallSummary: {
+                    totalTests: student.testResults.length,
+                    averageScore: student.testResults.length > 0
+                        ? Math.round((student.testResults.reduce((sum, result) => sum + result.percentage, 0) / student.testResults.length) * 100) / 100
+                        : 0,
+                    passRate: student.testResults.length > 0
+                        ? Math.round((student.testResults.filter(r => r.passed).length / student.testResults.length) * 100)
+                        : 0
+                }
+            }
+        });
+    } catch (error) {
+        console.error('[STUDENT PERFORMANCE] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** END OF ANALYTICS ROUTES ***
+// ===================================================================
+
+// 11. Initialize Data and Start Server
+const initializeData = async () => {
+    try {
+        const adminExists = await Admin.findOne({ username: 'admin' });
+        if (!adminExists) {
+            const hashedPassword = await bcrypt.hash('admin', 10);
+            const admin = new Admin({ username: 'admin', password: hashedPassword, name: 'System Administrator' });
+            await admin.save();
+            console.log('Default admin created (username: admin, password: admin)');
+        }
+
+        const subjectsExist = await Subject.findOne();
+        if (!subjectsExist) {
+            const subjects = [
+                { name: 'Mathematics', code: 'MATH', classLevel: 'All' },
+                { name: 'English', code: 'ENG', classLevel: 'All' },
+                { name: 'Science', code: 'SCI', classLevel: 'All' },
+                { name: 'History', code: 'HIST', classLevel: 'All' }
+            ];
+            await Subject.insertMany(subjects);
+            console.log('Default subjects created');
+        }
+    } catch (error) {
+        console.error('Error initializing data:', error);
+    }
+};
+
+
+app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server is running on http://localhost:${PORT}`);
+    initializeData();
+});
