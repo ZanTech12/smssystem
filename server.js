@@ -1,8 +1,3 @@
-// ===================================================================
-// *** COMPLETE SERVER.JS ***
-// ===================================================================
-
-// 1. Import Dependencies
 require('dotenv').config();
 const express = require('express');
 const mongoose = require('mongoose');
@@ -12,25 +7,34 @@ const cors = require('cors');
 const path = require('path');
 const axios = require('axios');
 
-// 2. Initialize Express App
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// 3. Middleware
-app.use(cors());
+// CORS - handles OPTIONS automatically
+const corsOptions = {
+    origin: [
+        'https://schoolcbt.onrender.com',
+        'http://localhost:3000',
+        'http://localhost:5500',
+    ],
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-auth-token'],
+    credentials: true,
+    optionsSuccessStatus: 200
+};
 
+app.use(cors(corsOptions));
+
+// Request logger
 app.use((req, res, next) => {
-    if (process.env.NODE_ENV === 'development') {
-        console.log(`[INCOMING REQUEST] ${req.method} ${req.originalUrl}`);
-    }
+    console.log(`[INCOMING] ${req.method} ${req.originalUrl}`);
     next();
 });
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-
-// 4. Connect to Database
+// Database
 mongoose.connect(process.env.MONGODB_URI, {
 }).then(() => {
     console.log('Connected to MongoDB');
@@ -38,6 +42,8 @@ mongoose.connect(process.env.MONGODB_URI, {
     console.error('MongoDB connection error:', err);
     process.exit(1);
 });
+
+
 
 // 5. Define Schemas and Models
 
