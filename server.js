@@ -13,7 +13,7 @@ const PORT = process.env.PORT || 5000;
 // CORS - handles OPTIONS automatically
 const corsOptions = {
     origin: [
-        'https://cschoolexam-dqfc.vercel.app/login', // Strictly your Vercel URL
+        'https://cschoolexam-dqfc.vercel.app', // Strictly your Vercel URL
         'http://localhost:3000',
         'http://localhost:5500',
     ],
