@@ -18,7 +18,7 @@ const corsOptions = {
         if (!origin) return callback(null, true);
 
         if (
-            origin.startsWith('https://localhost:') || 
+            origin.startsWith('http://localhost:') || 
             origin.endsWith('.vercel.app')
         ) {
             return callback(null, true);
