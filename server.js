@@ -12,21 +12,11 @@ const PORT = process.env.PORT || 5000;
 
 // CORS - handles OPTIONS automatically
 const corsOptions = {
-    // Using a function to allow ALL vercel.app links (preview & production) + localhost
-    origin: function (origin, callback) {
-        // Allow requests with no origin (like mobile apps, Postman, or server-to-server)
-        if (!origin) return callback(null, true);
-
-        if (
-            origin.startsWith('http://localhost:') || 
-            origin.endsWith('.vercel.app')
-        ) {
-            return callback(null, true);
-        } else {
-            const msg = 'The CORS policy for this site does not allow access from the specified Origin.';
-            return callback(new Error(msg), false);
-        }
-    },
+    origin: [
+        'https://cschoolexam-dqfc.vercel.app', // Strictly your Vercel URL
+        'http://localhost:3000',
+        'http://localhost:5500',
+    ],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-auth-token'],
     credentials: true,
@@ -52,7 +42,6 @@ mongoose.connect(process.env.MONGODB_URI, {
     console.error('MongoDB connection error:', err);
     process.exit(1);
 });
-
 
 // 5. Define Schemas and Models
 
