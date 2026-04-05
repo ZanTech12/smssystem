@@ -29,13 +29,6 @@ app.use((req, res, next) => {
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Serve Static Frontend Files in Production
-if (process.env.NODE_ENV === 'production') {
-    app.use(express.static(path.join(__dirname, '..', 'fontend', 'build')));
-    app.get(/.*/, (req, res) => {
-        res.sendFile(path.join(__dirname, '..', 'fontend', 'build', 'index.html'));
-    });
-}
 
 // 4. Connect to Database
 mongoose.connect(process.env.MONGODB_URI, {
