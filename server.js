@@ -13,8 +13,9 @@ const PORT = process.env.PORT || 5000;
 // CORS - handles OPTIONS automatically
 const corsOptions = {
     origin: [
-        'https://cschoolexam-dqfc.vercel.app', // Strictly your Vercel URL
-        'http://localhost:3000',
+        'https://cschoolexam-dqfc.vercel.app',
+        'http://10.109.136.57:3000',
+        'http://192.168.10.3:3000',
         'http://localhost:5500',
     ],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
@@ -34,17 +35,24 @@ app.use((req, res, next) => {
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// ✅ ADD IT RIGHT HERE
-app.get('/', (req, res) => res.json({ status: "SchoolCBT Backend is running successfully ✅" }));
+// ✅ Serve frontend build
+app.use(express.static(path.join(__dirname, 'frontend', 'build')));
 
-// Database
-mongoose.connect(process.env.MONGODB_URI, {
-}).then(() => {
+// Health check
+app.get('/', (req, res) =>
+    res.json({ status: "SchoolCBT Backend is running successfully ✅" })
+);
+
+// ================= DATABASE =================
+mongoose.connect(process.env.MONGODB_URI, {})
+.then(() => {
     console.log('Connected to MongoDB');
-}).catch(err => {
+})
+.catch(err => {
     console.error('MongoDB connection error:', err);
     process.exit(1);
 });
+
 
 // 5. Define Schemas and Models
 
