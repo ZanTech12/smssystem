@@ -14,9 +14,10 @@ const PORT = process.env.PORT || 5000;
 const corsOptions = {
     origin: [
         'https://cschoolexam-dqfc.vercel.app',
-        'http://10.109.136.57:3000',
         'http://192.168.10.3:3000',
         'http://localhost:5500',
+        'http://localhost:3000',
+    
     ],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-auth-token'],
@@ -3435,9 +3436,9 @@ app.get('/test-results', authenticateToken, isTeacherOrAdmin, async (req, res) =
                         studentId: student._id,
                         studentName: `${student.firstName} ${student.lastName}`,
                         admissionNumber: student.admissionNumber,
-                        classId: student.classId._id,
-                        className: student.classId.name,
-                        classLevel: student.classId.level,
+                        classId: student.classId ? student.classId._id : null,
+                        className: student.classId ? student.classId.name : 'Unassigned',
+                        classLevel: student.classId ? student.classId.level : 'Unassigned',
                         ...result.toObject()
                     });
                 }
@@ -3458,16 +3459,16 @@ app.get('/test-results', authenticateToken, isTeacherOrAdmin, async (req, res) =
             const test = testMap[result.testId.toString()];
             if (!test) return false;
 
-            if (classId && test.classId._id.toString() !== classId) return false;
-            if (subjectId && test.subjectId._id.toString() !== subjectId) return false;
+            if (classId && (!test.classId || test.classId._id.toString() !== classId)) return false;
+            if (subjectId && (!test.subjectId || test.subjectId._id.toString() !== subjectId)) return false;
 
             result.testTitle = test.title;
-            result.subjectId = test.subjectId._id;
-            result.subjectName = test.subjectId.name;
-            result.subjectCode = test.subjectId.code;
-            result.testClassId = test.classId._id;
-            result.testClassName = test.classId.name;
-            result.testClassLevel = test.classId.level;
+            result.subjectId = test.subjectId ? test.subjectId._id : null;
+            result.subjectName = test.subjectId ? test.subjectId.name : 'Unknown Subject';
+            result.subjectCode = test.subjectId ? test.subjectId.code : '';
+            result.testClassId = test.classId ? test.classId._id : null;
+            result.testClassName = test.classId ? test.classId.name : 'Unknown Class';
+            result.testClassLevel = test.classId ? test.classId.level : '';
             result.testStartDate = test.startDate;
             result.testEndDate = test.endDate;
             result.passMark = test.passMark;
@@ -3519,7 +3520,6 @@ app.get('/test-results/test/:testId', authenticateToken, isTeacherOrAdmin, async
 
         // --- FIXED TEACHER AUTHORIZATION LOGIC ---
         if (req.user.role === 'teacher') {
-            // 1. Check if test has valid class and subject
             if (!test.classId || !test.subjectId) {
                 return res.status(400).json({
                     success: false,
@@ -3527,7 +3527,6 @@ app.get('/test-results/test/:testId', authenticateToken, isTeacherOrAdmin, async
                 });
             }
 
-            // 2. Check TeacherAssignment table (Matches Frontend Logic!)
             const isAssigned = await TeacherAssignment.findOne({
                 teacher_id: req.user.id,
                 class_id: test.classId._id,
@@ -3535,8 +3534,8 @@ app.get('/test-results/test/:testId', authenticateToken, isTeacherOrAdmin, async
                 isActive: true
             });
 
-            // 3. Fallback: Check if they are the original creator (createdBy might be null)
-            const isCreator = test.createdBy && test.createdBy._id.toString() === req.user.id;
+            // FIXED: Safely check createdBy
+            const isCreator = test.createdBy && test.createdBy._id && test.createdBy._id.toString() === req.user.id;
 
             if (!isAssigned && !isCreator) {
                 return res.status(403).json({
@@ -3546,7 +3545,6 @@ app.get('/test-results/test/:testId', authenticateToken, isTeacherOrAdmin, async
             }
         }
 
-        // --- FIXED NULL CHECK FOR classId ---
         if (!test.classId) {
             return res.status(400).json({
                 success: false,
@@ -3666,7 +3664,8 @@ app.get('/test-results/class/:classId', authenticateToken, isTeacherOrAdmin, asy
             });
         }
 
-        if (req.user.role === 'teacher' && classData.teacherId._id.toString() !== req.user.id) {
+        // FIXED: Safely check teacherId
+        if (req.user.role === 'teacher' && (!classData.teacherId || classData.teacherId._id.toString() !== req.user.id)) {
             return res.status(403).json({
                 success: false,
                 message: 'Access denied. You can only view results for your own classes.'
@@ -3686,12 +3685,13 @@ app.get('/test-results/class/:classId', authenticateToken, isTeacherOrAdmin, asy
         const studentResultsByTest = {};
 
         tests.forEach(test => {
+            // FIXED: Safely assign subject data
             studentResultsByTest[test._id.toString()] = {
                 testId: test._id,
                 testTitle: test.title,
-                subjectId: test.subjectId._id,
-                subjectName: test.subjectId.name,
-                subjectCode: test.subjectId.code,
+                subjectId: test.subjectId ? test.subjectId._id : null,
+                subjectName: test.subjectId ? test.subjectId.name : 'Unknown Subject',
+                subjectCode: test.subjectId ? test.subjectId.code : '',
                 startDate: test.startDate,
                 endDate: test.endDate,
                 passMark: test.passMark,
@@ -3800,15 +3800,16 @@ app.get('/test-results/student/:studentId', authenticateToken, async (req, res) 
         const results = student.testResults.map(result => {
             const test = testMap[result.testId.toString()];
 
+            // FIXED: Safely assign class and subject data
             return {
                 testId: result.testId,
                 testTitle: test ? test.title : 'Unknown Test',
-                subjectId: test ? test.subjectId._id : null,
-                subjectName: test ? test.subjectId.name : 'Unknown Subject',
-                subjectCode: test ? test.subjectId.code : '',
-                classId: test ? test.classId._id : null,
-                className: test ? test.classId.name : 'Unknown Class',
-                classLevel: test ? test.classId.level : '',
+                subjectId: test && test.subjectId ? test.subjectId._id : null,
+                subjectName: test && test.subjectId ? test.subjectId.name : 'Unknown Subject',
+                subjectCode: test && test.subjectId ? test.subjectId.code : '',
+                classId: test && test.classId ? test.classId._id : null,
+                className: test && test.classId ? test.classId.name : 'Unknown Class',
+                classLevel: test && test.classId ? test.classId.level : '',
                 testStartDate: test ? test.startDate : null,
                 testEndDate: test ? test.endDate : null,
                 passMark: test ? test.passMark : 0,
@@ -3917,10 +3918,19 @@ app.get('/test-results/export/:testId', authenticateToken, isTeacherOrAdmin, asy
             });
         }
 
-        if (req.user.role === 'teacher' && test.createdBy._id.toString() !== req.user.id) {
+        // FIXED: Safely check createdBy
+        if (req.user.role === 'teacher' && (!test.createdBy || test.createdBy._id.toString() !== req.user.id)) {
             return res.status(403).json({
                 success: false,
                 message: 'Access denied. You can only export results for your own tests.'
+            });
+        }
+
+        // FIXED: Check if classId exists before finding students
+        if (!test.classId) {
+            return res.status(400).json({
+                success: false,
+                message: 'This test is not assigned to a valid class.'
             });
         }
 
@@ -3957,6 +3967,10 @@ app.get('/test-results/export/:testId', authenticateToken, isTeacherOrAdmin, asy
             }
         });
 
+        if (results.length === 0) {
+             return res.status(404).json({ success: false, message: 'No students found to export.' });
+        }
+
         const csv = [
             Object.keys(results[0]).join(','),
             ...results.map(result => Object.values(result).map(value => `"${value}"`).join(','))
@@ -3989,7 +4003,8 @@ app.delete('/test-results/:studentId/:testId', authenticateToken, isTeacherOrAdm
             });
         }
 
-        if (req.user.role === 'teacher' && test.createdBy.toString() !== req.user.id) {
+        // FIXED: Safely check createdBy
+        if (req.user.role === 'teacher' && (!test.createdBy || test.createdBy.toString() !== req.user.id)) {
             return res.status(403).json({
                 success: false,
                 message: 'Access denied. You can only delete results for your own tests.'
