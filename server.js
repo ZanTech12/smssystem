@@ -17,7 +17,7 @@ const corsOptions = {
         'http://192.168.10.3:3000',
         'http://localhost:5500',
         'http://localhost:3000',
-    
+        'http://10.109.136.57:3000'
     ],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-auth-token'],
@@ -937,9 +937,8 @@ app.get('/subjects/by-class/:classId', authenticateToken, async (req, res) => {
 
 app.get('/classes', authenticateToken, async (req, res) => {
     try {
-        const { page = 1, limit = 10, search, level, teacherId } = req.query;
-        const skip = (page - 1) * limit;
-
+        const { page = 1, limit = 10, search, level, teacherId, all } = req.query;
+        
         const query = { isActive: true };
 
         if (search) {
@@ -953,6 +952,30 @@ app.get('/classes', authenticateToken, async (req, res) => {
         if (teacherId) {
             query.teacherId = teacherId;
         }
+
+        // If 'all' parameter is passed, return all classes without pagination
+        if (all === 'true' || all === '1') {
+            const classes = await Class.find(query)
+                .populate('teacherId', 'firstName lastName email')
+                .populate('subjects', 'name code')
+                .sort({ name: 1, section: 1 });
+
+            const total = classes.length;
+
+            return res.json({
+                success: true,
+                data: classes,
+                pagination: {
+                    page: 1,
+                    limit: total,
+                    total,
+                    pages: 1
+                }
+            });
+        }
+
+        // Original paginated response
+        const skip = (page - 1) * limit;
 
         const classes = await Class.find(query)
             .populate('teacherId', 'firstName lastName email')
@@ -1216,6 +1239,44 @@ app.get('/classes-with-subjects/:id', authenticateToken, async (req, res) => {
         });
     }
 });
+
+// GET all classes for dropdown selection (no pagination)
+app.get('/classes/all', authenticateToken, async (req, res) => {
+    try {
+        const { search, level, session } = req.query;
+        
+        const query = { isActive: true };
+
+        if (search) {
+            query.name = { $regex: search, $options: 'i' };
+        }
+
+        if (level) {
+            query.level = level;
+        }
+
+        if (session) {
+            query.session = session;
+        }
+
+        const classes = await Class.find(query)
+            .select('name level section session')  // Only return needed fields
+            .sort({ name: 1, section: 1 });
+
+        res.json({
+            success: true,
+            data: classes
+        });
+    } catch (error) {
+        console.error('Error fetching all classes:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
 
 // ===================================================================
 // *** STUDENT ROUTES ***
