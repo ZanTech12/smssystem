@@ -1241,6 +1241,7 @@ app.get('/classes-with-subjects/:id', authenticateToken, async (req, res) => {
     }
 });
 
+
 // GET all classes for dropdown selection (no pagination)
 app.get('/classes/all', authenticateToken, async (req, res) => {
     try {
@@ -1261,7 +1262,8 @@ app.get('/classes/all', authenticateToken, async (req, res) => {
         }
 
         const classes = await Class.find(query)
-            .select('name level section session')  // Only return needed fields
+            .select('name level section session teacherId')  // Keep teacherId in select
+            .populate('teacherId', 'firstName lastName email')  // ADD THIS LINE
             .sort({ name: 1, section: 1 });
 
         res.json({
@@ -1277,7 +1279,6 @@ app.get('/classes/all', authenticateToken, async (req, res) => {
         });
     }
 });
-
 
 // ===================================================================
 // *** STUDENT ROUTES ***
