@@ -937,7 +937,8 @@ app.get('/subjects/by-class/:classId', authenticateToken, async (req, res) => {
 
 app.get('/classes', authenticateToken, async (req, res) => {
     try {
-        const { page = 1, limit = 10, search, level, teacherId, all } = req.query;
+        // Change default limit from 10 to a higher number
+        const { page = 1, limit = 1000, search, level, teacherId, all } = req.query;
         
         const query = { isActive: true };
 
@@ -974,7 +975,7 @@ app.get('/classes', authenticateToken, async (req, res) => {
             });
         }
 
-        // Original paginated response
+        // Original paginated response - but with higher default limit
         const skip = (page - 1) * limit;
 
         const classes = await Class.find(query)
