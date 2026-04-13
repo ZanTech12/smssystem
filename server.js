@@ -5929,13 +5929,214 @@ app.get('/continuous-assessments/:id', authenticateToken, async (req, res) => {
 });
 
 // Create or update CA for a student
-app.post('/continuous-assessments', authenticateToken, async (req, res) => {
+// ===================================================================
+// *** TEACHER CA UPLOAD ROUTES (Assignment-Protected) ***
+// ===================================================================
+
+// GET - Classes and subjects teacher can upload CA for
+app.get('/teacher/ca/eligible', authenticateToken, async (req, res) => {
     try {
-        if (!['admin', 'teacher'].includes(req.user.role)) {
-            return res.status(403).json({ success: false, message: 'Access denied.' });
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
         }
 
-        const { studentId, classId, subjectId, termId, sessionId, testScore, noteTakingScore, assignmentScore, examScore } = req.body;
+        const assignments = await TeacherAssignment.find({
+            teacher_id: req.user.id,
+            isActive: true
+        })
+            .populate('class_id', 'name level section session')
+            .populate('subject_id', 'name code');
+
+        if (assignments.length === 0) {
+            return res.json({
+                success: true,
+                data: [],
+                message: 'No class-subject assignments found. Contact admin for assignment.'
+            });
+        }
+
+        // Group by class for easier frontend display
+        const groupedByClass = {};
+
+        for (const assignment of assignments) {
+            const classId = assignment.class_id._id.toString();
+
+            if (!groupedByClass[classId]) {
+                groupedByClass[classId] = {
+                    classId: assignment.class_id._id,
+                    className: assignment.class_id.name,
+                    classLevel: assignment.class_id.level,
+                    classSection: assignment.class_id.section,
+                    classSession: assignment.class_id.session,
+                    subjects: []
+                };
+            }
+
+            groupedByClass[classId].subjects.push({
+                subjectId: assignment.subject_id._id,
+                subjectName: assignment.subject_id.name,
+                subjectCode: assignment.subject_id.code,
+                assignmentId: assignment._id
+            });
+        }
+
+        const result = Object.values(groupedByClass);
+
+        res.json({
+            success: true,
+            data: result,
+            message: `Found ${result.length} class(es) with ${assignments.length} subject assignment(s)`
+        });
+    } catch (error) {
+        console.error('[TEACHER CA ELIGIBLE] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Students in a class for CA upload (teacher's assigned class only)
+app.get('/teacher/ca/:classId/:subjectId/students', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { classId, subjectId } = req.params;
+        const { termId, sessionId } = req.query;
+
+        // ========== CRITICAL: Verify teacher assignment ==========
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: req.user.id,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not assigned to this class and subject combination.' 
+            });
+        }
+
+        // Get students in the class
+        const students = await Student.find({ classId })
+            .select('firstName lastName admissionNumber gender')
+            .sort({ lastName: 1, firstName: 1 });
+
+        if (students.length === 0) {
+            return res.json({
+                success: true,
+                data: [],
+                classInfo: null,
+                subjectInfo: null,
+                message: 'No students found in this class.'
+            });
+        }
+
+        // Get class and subject details
+        const classInfo = await Class.findById(classId).select('name level section session');
+        const subjectInfo = await Subject.findById(subjectId).select('name code');
+
+        // Determine term and session
+        let term, session;
+
+        if (termId) {
+            term = await Term.findById(termId);
+        }
+        if (!term) {
+            term = await Term.findOne({ status: 'active', isActive: true });
+        }
+        if (!term) {
+            term = await Term.findOne({ isActive: true }).sort({ startDate: -1 });
+        }
+
+        if (sessionId) {
+            session = await Session.findById(sessionId);
+        }
+        if (!session && term) {
+            session = term.session ? await Session.findById(term.session) : null;
+        }
+        if (!session) {
+            session = await Session.findOne({ isActive: true }).sort({ name: -1 });
+        }
+
+        // Get existing CA records for these students
+        const studentIds = students.map(s => s._id);
+        const existingCA = await ContinuousAssessment.find({
+            studentId: { $in: studentIds },
+            classId,
+            subjectId,
+            termId: term ? term._id : null,
+            sessionId: session ? session._id : null
+        });
+
+        // Create a map for quick lookup
+        const caMap = {};
+        existingCA.forEach(ca => {
+            caMap[ca.studentId.toString()] = ca;
+        });
+
+        // Combine student data with existing CA
+        const studentsWithCA = students.map(student => {
+            const existing = caMap[student._id.toString()];
+            return {
+                studentId: student._id,
+                firstName: student.firstName,
+                lastName: student.lastName,
+                admissionNumber: student.admissionNumber,
+                gender: student.gender,
+                existingCA: existing ? {
+                    id: existing._id,
+                    testScore: existing.testScore,
+                    noteTakingScore: existing.noteTakingScore,
+                    assignmentScore: existing.assignmentScore,
+                    totalCA: existing.totalCA,
+                    examScore: existing.examScore,
+                    totalScore: existing.totalScore,
+                    grade: existing.grade,
+                    remark: existing.remark,
+                    status: existing.status
+                } : null
+            };
+        });
+
+        res.json({
+            success: true,
+            data: studentsWithCA,
+            classInfo,
+            subjectInfo,
+            termInfo: term ? {
+                id: term._id,
+                name: term.name,
+                status: term.status
+            } : null,
+            sessionInfo: session ? {
+                id: session._id,
+                name: session.name
+            } : null,
+            stats: {
+                totalStudents: students.length,
+                withExistingCA: existingCA.length,
+                withoutCA: students.length - existingCA.length
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER CA STUDENTS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST - Upload CA for single student (assignment-protected)
+app.post('/teacher/ca/upload', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { 
+            studentId, classId, subjectId, termId, sessionId,
+            testScore, noteTakingScore, assignmentScore, examScore 
+        } = req.body;
 
         if (!studentId || !classId || !subjectId || !termId || !sessionId) {
             return res.status(400).json({ 
@@ -5944,7 +6145,31 @@ app.post('/continuous-assessments', authenticateToken, async (req, res) => {
             });
         }
 
-        // Validate scores
+        // ========== CRITICAL: Verify teacher assignment ==========
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: req.user.id,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not assigned to this class and subject combination.' 
+            });
+        }
+
+        // Validate student is in this class
+        const student = await Student.findOne({ _id: studentId, classId });
+        if (!student) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Student not found or not enrolled in this class.' 
+            });
+        }
+
+        // Validate and clamp scores
         const validateScore = (score, max) => {
             if (score === undefined || score === null) return 0;
             return Math.min(Math.max(Number(score) || 0, 0), max);
@@ -5962,45 +6187,46 @@ app.post('/continuous-assessments', authenticateToken, async (req, res) => {
         // Calculate grade
         const { grade, remark } = await calculateGrade(totalScore);
 
-        // Set teacherId
-        let teacherId = req.body.teacherId || req.user.id;
-        if (req.user.role === 'teacher') {
-            teacherId = req.user.id;
-        }
-
-        // Check if assessment exists (upsert)
-        const existingAssessment = await ContinuousAssessment.findOne({
+        // Check for existing CA (upsert)
+        const existingCA = await ContinuousAssessment.findOne({
             studentId,
             subjectId,
             termId,
             sessionId
         });
 
-        let assessment;
-        if (existingAssessment) {
-            // Update existing
-            existingAssessment.testScore = validatedTestScore;
-            existingAssessment.noteTakingScore = validatedNoteScore;
-            existingAssessment.assignmentScore = validatedAssignmentScore;
-            existingAssessment.totalCA = totalCA;
-            existingAssessment.examScore = validatedExamScore;
-            existingAssessment.totalScore = totalScore;
-            existingAssessment.grade = grade;
-            existingAssessment.remark = remark;
-            existingAssessment.teacherId = teacherId;
-            existingAssessment.classId = classId;
+        // Prevent modifying approved CA
+        if (existingCA && existingCA.status === 'approved') {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Cannot modify approved assessment. Contact admin to make changes.' 
+            });
+        }
 
-            await existingAssessment.save();
-            assessment = existingAssessment;
+        let assessment;
+        if (existingCA) {
+            existingCA.testScore = validatedTestScore;
+            existingCA.noteTakingScore = validatedNoteScore;
+            existingCA.assignmentScore = validatedAssignmentScore;
+            existingCA.totalCA = totalCA;
+            existingCA.examScore = validatedExamScore;
+            existingCA.totalScore = totalScore;
+            existingCA.grade = grade;
+            existingCA.remark = remark;
+            existingCA.teacherId = req.user.id;
+            existingCA.classId = classId;
+            existingCA.status = 'draft'; // Reset to draft if modifying
+
+            await existingCA.save();
+            assessment = existingCA;
         } else {
-            // Create new
             assessment = new ContinuousAssessment({
                 studentId,
                 classId,
                 subjectId,
                 termId,
                 sessionId,
-                teacherId,
+                teacherId: req.user.id,
                 testScore: validatedTestScore,
                 noteTakingScore: validatedNoteScore,
                 assignmentScore: validatedAssignmentScore,
@@ -6008,23 +6234,368 @@ app.post('/continuous-assessments', authenticateToken, async (req, res) => {
                 examScore: validatedExamScore,
                 totalScore,
                 grade,
-                remark
+                remark,
+                status: 'draft'
             });
             await assessment.save();
         }
 
-        await assessment.populate(['studentId', 'classId', 'subjectId', 'termId', 'sessionId', 'teacherId']);
+        await assessment.populate(['studentId', 'classId', 'subjectId', 'termId', 'sessionId']);
 
-        res.status(201).json({ 
+        res.status(200).json({ 
             success: true, 
-            message: existingAssessment ? 'Assessment updated successfully' : 'Assessment created successfully',
+            message: existingCA ? 'CA updated successfully' : 'CA uploaded successfully',
             data: assessment 
         });
     } catch (error) {
-        console.error('Error creating/updating continuous assessment:', error);
+        console.error('[TEACHER CA UPLOAD] Error:', error);
         if (error.code === 11000) {
-            return res.status(400).json({ success: false, message: 'Assessment already exists for this student, subject, term, and session combination.' });
+            return res.status(400).json({ success: false, message: 'CA already exists for this student and subject.' });
         }
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST - Bulk upload CA for multiple students (assignment-protected)
+app.post('/teacher/ca/upload/bulk', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { 
+            classId, subjectId, termId, sessionId, 
+            assessments 
+        } = req.body;
+
+        if (!classId || !subjectId || !termId || !sessionId) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Class, Subject, Term, and Session are required.' 
+            });
+        }
+
+        if (!assessments || !Array.isArray(assessments) || assessments.length === 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Assessments array is required.' 
+            });
+        }
+
+        // ========== CRITICAL: Verify teacher assignment ==========
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: req.user.id,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not assigned to this class and subject combination.' 
+            });
+        }
+
+        // Get all students in this class for validation
+        const classStudents = await Student.find({ classId }).select('_id');
+        const classStudentIds = new Set(classStudents.map(s => s._id.toString()));
+
+        const validateScore = (score, max) => {
+            if (score === undefined || score === null) return 0;
+            return Math.min(Math.max(Number(score) || 0, 0), max);
+        };
+
+        const results = [];
+        const errors = [];
+        let createdCount = 0;
+        let updatedCount = 0;
+        let skippedCount = 0;
+
+        for (const item of assessments) {
+            try {
+                const { studentId, testScore, noteTakingScore, assignmentScore, examScore } = item;
+
+                if (!studentId) {
+                    errors.push({ studentId: 'missing', message: 'Student ID is required' });
+                    continue;
+                }
+
+                // Verify student belongs to this class
+                if (!classStudentIds.has(studentId.toString())) {
+                    errors.push({ 
+                        studentId, 
+                        message: 'Student is not enrolled in this class' 
+                    });
+                    skippedCount++;
+                    continue;
+                }
+
+                // Check for existing approved CA
+                const existingApproved = await ContinuousAssessment.findOne({
+                    studentId,
+                    subjectId,
+                    termId,
+                    sessionId,
+                    status: 'approved'
+                });
+
+                if (existingApproved) {
+                    errors.push({ 
+                        studentId, 
+                        message: 'CA already approved - cannot modify' 
+                    });
+                    skippedCount++;
+                    continue;
+                }
+
+                const validatedTestScore = validateScore(testScore, 20);
+                const validatedNoteScore = validateScore(noteTakingScore, 10);
+                const validatedAssignmentScore = validateScore(assignmentScore, 10);
+                const validatedExamScore = validateScore(examScore, 60);
+
+                const totalCA = validatedTestScore + validatedNoteScore + validatedAssignmentScore;
+                const totalScore = totalCA + validatedExamScore;
+                const { grade, remark } = await calculateGrade(totalScore);
+
+                const existingCA = await ContinuousAssessment.findOne({
+                    studentId,
+                    subjectId,
+                    termId,
+                    sessionId
+                });
+
+                if (existingCA) {
+                    existingCA.testScore = validatedTestScore;
+                    existingCA.noteTakingScore = validatedNoteScore;
+                    existingCA.assignmentScore = validatedAssignmentScore;
+                    existingCA.totalCA = totalCA;
+                    existingCA.examScore = validatedExamScore;
+                    existingCA.totalScore = totalScore;
+                    existingCA.grade = grade;
+                    existingCA.remark = remark;
+                    existingCA.teacherId = req.user.id;
+                    existingCA.classId = classId;
+                    existingCA.status = 'draft';
+                    await existingCA.save();
+                    updatedCount++;
+                    results.push({ studentId, action: 'updated', totalScore, grade });
+                } else {
+                    const newAssessment = new ContinuousAssessment({
+                        studentId,
+                        classId,
+                        subjectId,
+                        termId,
+                        sessionId,
+                        teacherId: req.user.id,
+                        testScore: validatedTestScore,
+                        noteTakingScore: validatedNoteScore,
+                        assignmentScore: validatedAssignmentScore,
+                        totalCA,
+                        examScore: validatedExamScore,
+                        totalScore,
+                        grade,
+                        remark,
+                        status: 'draft'
+                    });
+                    await newAssessment.save();
+                    createdCount++;
+                    results.push({ studentId, action: 'created', totalScore, grade });
+                }
+            } catch (error) {
+                errors.push({ studentId: item.studentId, message: error.message });
+            }
+        }
+
+        res.json({
+            success: true,
+            message: `CA upload completed`,
+            data: {
+                summary: {
+                    total: assessments.length,
+                    created: createdCount,
+                    updated: updatedCount,
+                    skipped: skippedCount,
+                    errors: errors.length
+                },
+                results,
+                errors: errors.length > 0 ? errors : undefined
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER CA BULK UPLOAD] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// PUT - Submit CA for approval (teacher's own assessments only)
+app.put('/teacher/ca/submit/:classId/:subjectId', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { classId, subjectId } = req.params;
+        const { termId, sessionId } = req.body;
+
+        // ========== CRITICAL: Verify teacher assignment ==========
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: req.user.id,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not assigned to this class and subject combination.' 
+            });
+        }
+
+        const query = {
+            teacherId: req.user.id,
+            classId,
+            subjectId,
+            status: 'draft'
+        };
+
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+
+        const result = await ContinuousAssessment.updateMany(query, { 
+            status: 'submitted',
+            $set: { status: 'submitted' }
+        });
+
+        res.json({ 
+            success: true, 
+            message: `${result.modifiedCount} assessment(s) submitted for approval`,
+            data: {
+                submitted: result.modifiedCount
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER CA SUBMIT] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Teacher's own CA submissions and their status
+app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { classId, subjectId, termId, sessionId, status } = req.query;
+
+        // Get teacher's assignments to filter valid combinations
+        const teacherAssignments = await TeacherAssignment.find({
+            teacher_id: req.user.id,
+            isActive: true
+        });
+
+        if (teacherAssignments.length === 0) {
+            return res.json({ success: true, data: [], message: 'No assignments found.' });
+        }
+
+        // Build query for class-subject combinations teacher is assigned to
+        const classSubjectCombinations = teacherAssignments.map(a => ({
+            classId: a.class_id,
+            subjectId: a.subject_id
+        }));
+
+        const orConditions = classSubjectCombinations.map(c => ({
+            classId: c.classId,
+            subjectId: c.subjectId
+        }));
+
+        const query = {
+            teacherId: req.user.id,
+            $or: orConditions
+        };
+
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+        if (status) query.status = status;
+
+        const assessments = await ContinuousAssessment.find(query)
+            .populate('studentId', 'firstName lastName admissionNumber')
+            .populate('classId', 'name level section')
+            .populate('subjectId', 'name code')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name')
+            .populate('approvedBy', 'name')
+            .sort({ createdAt: -1 });
+
+        // Group by class and subject for summary
+        const summary = {};
+        assessments.forEach(a => {
+            const key = `${a.classId._id}-${a.subjectId._id}`;
+            if (!summary[key]) {
+                summary[key] = {
+                    className: a.classId.name,
+                    classSection: a.classId.section,
+                    subjectName: a.subjectId.name,
+                    total: 0,
+                    draft: 0,
+                    submitted: 0,
+                    approved: 0
+                };
+            }
+            summary[key].total++;
+            summary[key][a.status]++;
+        });
+
+        res.json({
+            success: true,
+            data: assessments,
+            summary: Object.values(summary),
+            message: `Found ${assessments.length} assessment(s)`
+        });
+    } catch (error) {
+        console.error('[TEACHER CA SUBMISSIONS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// DELETE - Delete draft CA (teacher's own only)
+app.delete('/teacher/ca/:id', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const assessment = await ContinuousAssessment.findById(req.params.id);
+        
+        if (!assessment) {
+            return res.status(404).json({ success: false, message: 'Assessment not found.' });
+        }
+
+        // Verify ownership
+        if (assessment.teacherId.toString() !== req.user.id) {
+            return res.status(403).json({ success: false, message: 'You can only delete your own assessments.' });
+        }
+
+        // Cannot delete approved assessments
+        if (assessment.status === 'approved') {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Cannot delete approved assessment. Contact admin.' 
+            });
+        }
+
+        await ContinuousAssessment.findByIdAndDelete(req.params.id);
+
+        res.json({ 
+            success: true, 
+            message: 'Assessment deleted successfully' 
+        });
+    } catch (error) {
+        console.error('[TEACHER CA DELETE] Error:', error);
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
@@ -6131,6 +6702,677 @@ app.post('/continuous-assessments/bulk', authenticateToken, async (req, res) => 
         });
     } catch (error) {
         console.error('Error bulk creating assessments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// ===================================================================
+// *** TEACHER CA UPLOAD ROUTES (Assignment-Protected) ***
+// ===================================================================
+
+// GET - Classes and subjects teacher can upload CA for
+app.get('/teacher/ca/eligible', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const assignments = await TeacherAssignment.find({
+            teacher_id: req.user.id,
+            isActive: true
+        })
+            .populate('class_id', 'name level section session')
+            .populate('subject_id', 'name code');
+
+        if (assignments.length === 0) {
+            return res.json({
+                success: true,
+                data: [],
+                message: 'No class-subject assignments found. Contact admin for assignment.'
+            });
+        }
+
+        // Group by class for easier frontend display
+        const groupedByClass = {};
+
+        for (const assignment of assignments) {
+            const classId = assignment.class_id._id.toString();
+
+            if (!groupedByClass[classId]) {
+                groupedByClass[classId] = {
+                    classId: assignment.class_id._id,
+                    className: assignment.class_id.name,
+                    classLevel: assignment.class_id.level,
+                    classSection: assignment.class_id.section,
+                    classSession: assignment.class_id.session,
+                    subjects: []
+                };
+            }
+
+            groupedByClass[classId].subjects.push({
+                subjectId: assignment.subject_id._id,
+                subjectName: assignment.subject_id.name,
+                subjectCode: assignment.subject_id.code,
+                assignmentId: assignment._id
+            });
+        }
+
+        const result = Object.values(groupedByClass);
+
+        res.json({
+            success: true,
+            data: result,
+            message: `Found ${result.length} class(es) with ${assignments.length} subject assignment(s)`
+        });
+    } catch (error) {
+        console.error('[TEACHER CA ELIGIBLE] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Students in a class for CA upload (teacher's assigned class only)
+app.get('/teacher/ca/:classId/:subjectId/students', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { classId, subjectId } = req.params;
+        const { termId, sessionId } = req.query;
+
+        // ========== CRITICAL: Verify teacher assignment ==========
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: req.user.id,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not assigned to this class and subject combination.' 
+            });
+        }
+
+        // Get students in the class
+        const students = await Student.find({ classId })
+            .select('firstName lastName admissionNumber gender')
+            .sort({ lastName: 1, firstName: 1 });
+
+        if (students.length === 0) {
+            return res.json({
+                success: true,
+                data: [],
+                classInfo: null,
+                subjectInfo: null,
+                message: 'No students found in this class.'
+            });
+        }
+
+        // Get class and subject details
+        const classInfo = await Class.findById(classId).select('name level section session');
+        const subjectInfo = await Subject.findById(subjectId).select('name code');
+
+        // Determine term and session
+        let term, session;
+
+        if (termId) {
+            term = await Term.findById(termId);
+        }
+        if (!term) {
+            term = await Term.findOne({ status: 'active', isActive: true });
+        }
+        if (!term) {
+            term = await Term.findOne({ isActive: true }).sort({ startDate: -1 });
+        }
+
+        if (sessionId) {
+            session = await Session.findById(sessionId);
+        }
+        if (!session && term) {
+            session = term.session ? await Session.findById(term.session) : null;
+        }
+        if (!session) {
+            session = await Session.findOne({ isActive: true }).sort({ name: -1 });
+        }
+
+        // Get existing CA records for these students
+        const studentIds = students.map(s => s._id);
+        const existingCA = await ContinuousAssessment.find({
+            studentId: { $in: studentIds },
+            classId,
+            subjectId,
+            termId: term ? term._id : null,
+            sessionId: session ? session._id : null
+        });
+
+        // Create a map for quick lookup
+        const caMap = {};
+        existingCA.forEach(ca => {
+            caMap[ca.studentId.toString()] = ca;
+        });
+
+        // Combine student data with existing CA
+        const studentsWithCA = students.map(student => {
+            const existing = caMap[student._id.toString()];
+            return {
+                studentId: student._id,
+                firstName: student.firstName,
+                lastName: student.lastName,
+                admissionNumber: student.admissionNumber,
+                gender: student.gender,
+                existingCA: existing ? {
+                    id: existing._id,
+                    testScore: existing.testScore,
+                    noteTakingScore: existing.noteTakingScore,
+                    assignmentScore: existing.assignmentScore,
+                    totalCA: existing.totalCA,
+                    examScore: existing.examScore,
+                    totalScore: existing.totalScore,
+                    grade: existing.grade,
+                    remark: existing.remark,
+                    status: existing.status
+                } : null
+            };
+        });
+
+        res.json({
+            success: true,
+            data: studentsWithCA,
+            classInfo,
+            subjectInfo,
+            termInfo: term ? {
+                id: term._id,
+                name: term.name,
+                status: term.status
+            } : null,
+            sessionInfo: session ? {
+                id: session._id,
+                name: session.name
+            } : null,
+            stats: {
+                totalStudents: students.length,
+                withExistingCA: existingCA.length,
+                withoutCA: students.length - existingCA.length
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER CA STUDENTS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST - Upload CA for single student (assignment-protected)
+app.post('/teacher/ca/upload', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { 
+            studentId, classId, subjectId, termId, sessionId,
+            testScore, noteTakingScore, assignmentScore, examScore 
+        } = req.body;
+
+        if (!studentId || !classId || !subjectId || !termId || !sessionId) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Student, Class, Subject, Term, and Session are required.' 
+            });
+        }
+
+        // ========== CRITICAL: Verify teacher assignment ==========
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: req.user.id,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not assigned to this class and subject combination.' 
+            });
+        }
+
+        // Validate student is in this class
+        const student = await Student.findOne({ _id: studentId, classId });
+        if (!student) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Student not found or not enrolled in this class.' 
+            });
+        }
+
+        // Validate and clamp scores
+        const validateScore = (score, max) => {
+            if (score === undefined || score === null) return 0;
+            return Math.min(Math.max(Number(score) || 0, 0), max);
+        };
+
+        const validatedTestScore = validateScore(testScore, 20);
+        const validatedNoteScore = validateScore(noteTakingScore, 10);
+        const validatedAssignmentScore = validateScore(assignmentScore, 10);
+        const validatedExamScore = validateScore(examScore, 60);
+
+        // Calculate totals
+        const totalCA = validatedTestScore + validatedNoteScore + validatedAssignmentScore;
+        const totalScore = totalCA + validatedExamScore;
+
+        // Calculate grade
+        const { grade, remark } = await calculateGrade(totalScore);
+
+        // Check for existing CA (upsert)
+        const existingCA = await ContinuousAssessment.findOne({
+            studentId,
+            subjectId,
+            termId,
+            sessionId
+        });
+
+        // Prevent modifying approved CA
+        if (existingCA && existingCA.status === 'approved') {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Cannot modify approved assessment. Contact admin to make changes.' 
+            });
+        }
+
+        let assessment;
+        if (existingCA) {
+            existingCA.testScore = validatedTestScore;
+            existingCA.noteTakingScore = validatedNoteScore;
+            existingCA.assignmentScore = validatedAssignmentScore;
+            existingCA.totalCA = totalCA;
+            existingCA.examScore = validatedExamScore;
+            existingCA.totalScore = totalScore;
+            existingCA.grade = grade;
+            existingCA.remark = remark;
+            existingCA.teacherId = req.user.id;
+            existingCA.classId = classId;
+            existingCA.status = 'draft'; // Reset to draft if modifying
+
+            await existingCA.save();
+            assessment = existingCA;
+        } else {
+            assessment = new ContinuousAssessment({
+                studentId,
+                classId,
+                subjectId,
+                termId,
+                sessionId,
+                teacherId: req.user.id,
+                testScore: validatedTestScore,
+                noteTakingScore: validatedNoteScore,
+                assignmentScore: validatedAssignmentScore,
+                totalCA,
+                examScore: validatedExamScore,
+                totalScore,
+                grade,
+                remark,
+                status: 'draft'
+            });
+            await assessment.save();
+        }
+
+        await assessment.populate(['studentId', 'classId', 'subjectId', 'termId', 'sessionId']);
+
+        res.status(200).json({ 
+            success: true, 
+            message: existingCA ? 'CA updated successfully' : 'CA uploaded successfully',
+            data: assessment 
+        });
+    } catch (error) {
+        console.error('[TEACHER CA UPLOAD] Error:', error);
+        if (error.code === 11000) {
+            return res.status(400).json({ success: false, message: 'CA already exists for this student and subject.' });
+        }
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST - Bulk upload CA for multiple students (assignment-protected)
+app.post('/teacher/ca/upload/bulk', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { 
+            classId, subjectId, termId, sessionId, 
+            assessments 
+        } = req.body;
+
+        if (!classId || !subjectId || !termId || !sessionId) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Class, Subject, Term, and Session are required.' 
+            });
+        }
+
+        if (!assessments || !Array.isArray(assessments) || assessments.length === 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Assessments array is required.' 
+            });
+        }
+
+        // ========== CRITICAL: Verify teacher assignment ==========
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: req.user.id,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not assigned to this class and subject combination.' 
+            });
+        }
+
+        // Get all students in this class for validation
+        const classStudents = await Student.find({ classId }).select('_id');
+        const classStudentIds = new Set(classStudents.map(s => s._id.toString()));
+
+        const validateScore = (score, max) => {
+            if (score === undefined || score === null) return 0;
+            return Math.min(Math.max(Number(score) || 0, 0), max);
+        };
+
+        const results = [];
+        const errors = [];
+        let createdCount = 0;
+        let updatedCount = 0;
+        let skippedCount = 0;
+
+        for (const item of assessments) {
+            try {
+                const { studentId, testScore, noteTakingScore, assignmentScore, examScore } = item;
+
+                if (!studentId) {
+                    errors.push({ studentId: 'missing', message: 'Student ID is required' });
+                    continue;
+                }
+
+                // Verify student belongs to this class
+                if (!classStudentIds.has(studentId.toString())) {
+                    errors.push({ 
+                        studentId, 
+                        message: 'Student is not enrolled in this class' 
+                    });
+                    skippedCount++;
+                    continue;
+                }
+
+                // Check for existing approved CA
+                const existingApproved = await ContinuousAssessment.findOne({
+                    studentId,
+                    subjectId,
+                    termId,
+                    sessionId,
+                    status: 'approved'
+                });
+
+                if (existingApproved) {
+                    errors.push({ 
+                        studentId, 
+                        message: 'CA already approved - cannot modify' 
+                    });
+                    skippedCount++;
+                    continue;
+                }
+
+                const validatedTestScore = validateScore(testScore, 20);
+                const validatedNoteScore = validateScore(noteTakingScore, 10);
+                const validatedAssignmentScore = validateScore(assignmentScore, 10);
+                const validatedExamScore = validateScore(examScore, 60);
+
+                const totalCA = validatedTestScore + validatedNoteScore + validatedAssignmentScore;
+                const totalScore = totalCA + validatedExamScore;
+                const { grade, remark } = await calculateGrade(totalScore);
+
+                const existingCA = await ContinuousAssessment.findOne({
+                    studentId,
+                    subjectId,
+                    termId,
+                    sessionId
+                });
+
+                if (existingCA) {
+                    existingCA.testScore = validatedTestScore;
+                    existingCA.noteTakingScore = validatedNoteScore;
+                    existingCA.assignmentScore = validatedAssignmentScore;
+                    existingCA.totalCA = totalCA;
+                    existingCA.examScore = validatedExamScore;
+                    existingCA.totalScore = totalScore;
+                    existingCA.grade = grade;
+                    existingCA.remark = remark;
+                    existingCA.teacherId = req.user.id;
+                    existingCA.classId = classId;
+                    existingCA.status = 'draft';
+                    await existingCA.save();
+                    updatedCount++;
+                    results.push({ studentId, action: 'updated', totalScore, grade });
+                } else {
+                    const newAssessment = new ContinuousAssessment({
+                        studentId,
+                        classId,
+                        subjectId,
+                        termId,
+                        sessionId,
+                        teacherId: req.user.id,
+                        testScore: validatedTestScore,
+                        noteTakingScore: validatedNoteScore,
+                        assignmentScore: validatedAssignmentScore,
+                        totalCA,
+                        examScore: validatedExamScore,
+                        totalScore,
+                        grade,
+                        remark,
+                        status: 'draft'
+                    });
+                    await newAssessment.save();
+                    createdCount++;
+                    results.push({ studentId, action: 'created', totalScore, grade });
+                }
+            } catch (error) {
+                errors.push({ studentId: item.studentId, message: error.message });
+            }
+        }
+
+        res.json({
+            success: true,
+            message: `CA upload completed`,
+            data: {
+                summary: {
+                    total: assessments.length,
+                    created: createdCount,
+                    updated: updatedCount,
+                    skipped: skippedCount,
+                    errors: errors.length
+                },
+                results,
+                errors: errors.length > 0 ? errors : undefined
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER CA BULK UPLOAD] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// PUT - Submit CA for approval (teacher's own assessments only)
+app.put('/teacher/ca/submit/:classId/:subjectId', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { classId, subjectId } = req.params;
+        const { termId, sessionId } = req.body;
+
+        // ========== CRITICAL: Verify teacher assignment ==========
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: req.user.id,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not assigned to this class and subject combination.' 
+            });
+        }
+
+        const query = {
+            teacherId: req.user.id,
+            classId,
+            subjectId,
+            status: 'draft'
+        };
+
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+
+        const result = await ContinuousAssessment.updateMany(query, { 
+            status: 'submitted',
+            $set: { status: 'submitted' }
+        });
+
+        res.json({ 
+            success: true, 
+            message: `${result.modifiedCount} assessment(s) submitted for approval`,
+            data: {
+                submitted: result.modifiedCount
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER CA SUBMIT] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Teacher's own CA submissions and their status
+app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { classId, subjectId, termId, sessionId, status } = req.query;
+
+        // Get teacher's assignments to filter valid combinations
+        const teacherAssignments = await TeacherAssignment.find({
+            teacher_id: req.user.id,
+            isActive: true
+        });
+
+        if (teacherAssignments.length === 0) {
+            return res.json({ success: true, data: [], message: 'No assignments found.' });
+        }
+
+        // Build query for class-subject combinations teacher is assigned to
+        const classSubjectCombinations = teacherAssignments.map(a => ({
+            classId: a.class_id,
+            subjectId: a.subject_id
+        }));
+
+        const orConditions = classSubjectCombinations.map(c => ({
+            classId: c.classId,
+            subjectId: c.subjectId
+        }));
+
+        const query = {
+            teacherId: req.user.id,
+            $or: orConditions
+        };
+
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+        if (status) query.status = status;
+
+        const assessments = await ContinuousAssessment.find(query)
+            .populate('studentId', 'firstName lastName admissionNumber')
+            .populate('classId', 'name level section')
+            .populate('subjectId', 'name code')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name')
+            .populate('approvedBy', 'name')
+            .sort({ createdAt: -1 });
+
+        // Group by class and subject for summary
+        const summary = {};
+        assessments.forEach(a => {
+            const key = `${a.classId._id}-${a.subjectId._id}`;
+            if (!summary[key]) {
+                summary[key] = {
+                    className: a.classId.name,
+                    classSection: a.classId.section,
+                    subjectName: a.subjectId.name,
+                    total: 0,
+                    draft: 0,
+                    submitted: 0,
+                    approved: 0
+                };
+            }
+            summary[key].total++;
+            summary[key][a.status]++;
+        });
+
+        res.json({
+            success: true,
+            data: assessments,
+            summary: Object.values(summary),
+            message: `Found ${assessments.length} assessment(s)`
+        });
+    } catch (error) {
+        console.error('[TEACHER CA SUBMISSIONS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// DELETE - Delete draft CA (teacher's own only)
+app.delete('/teacher/ca/:id', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const assessment = await ContinuousAssessment.findById(req.params.id);
+        
+        if (!assessment) {
+            return res.status(404).json({ success: false, message: 'Assessment not found.' });
+        }
+
+        // Verify ownership
+        if (assessment.teacherId.toString() !== req.user.id) {
+            return res.status(403).json({ success: false, message: 'You can only delete your own assessments.' });
+        }
+
+        // Cannot delete approved assessments
+        if (assessment.status === 'approved') {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Cannot delete approved assessment. Contact admin.' 
+            });
+        }
+
+        await ContinuousAssessment.findByIdAndDelete(req.params.id);
+
+        res.json({ 
+            success: true, 
+            message: 'Assessment deleted successfully' 
+        });
+    } catch (error) {
+        console.error('[TEACHER CA DELETE] Error:', error);
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
