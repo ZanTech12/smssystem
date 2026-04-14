@@ -7651,6 +7651,39 @@ app.put('/continuous-assessments/:id/approve', authenticateToken, async (req, re
     }
 });
 
+// Unapprove CA
+app.put('/continuous-assessments/:id/unapprove', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const assessment = await ContinuousAssessment.findById(req.params.id);
+        if (!assessment) {
+            return res.status(404).json({ success: false, message: 'Assessment not found' });
+        }
+
+        if (assessment.status !== 'approved') {
+            return res.status(400).json({ success: false, message: 'Only approved assessments can be unapproved.' });
+        }
+
+        assessment.status = 'submitted';
+        assessment.approvedBy = undefined;
+        assessment.approvedAt = undefined;
+        await assessment.save();
+
+        await assessment.populate(['studentId', 'subjectId', 'approvedBy']);
+
+        res.json({ 
+            success: true, 
+            message: 'Assessment unapproved successfully',
+            data: assessment 
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
 // Delete CA
 app.delete('/continuous-assessments/:id', authenticateToken, async (req, res) => {
     try {
