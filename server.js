@@ -154,10 +154,12 @@ classSchema.pre('save', async function () {
     }
 });
 
+
 const studentSchema = new mongoose.Schema({
     firstName: { type: String, required: true },
     lastName: { type: String, required: true },
-    admissionNumber: { type: String, required: true, unique: true },
+    // Required is removed so CSV uploads don't crash before this number is generated
+    admissionNumber: { type: String, unique: true, index: true }, 
     classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class' },
     gender: { type: String, enum: ['Male', 'Female', 'Other'] },
     testResults: [{
@@ -170,6 +172,50 @@ const studentSchema = new mongoose.Schema({
         date: { type: Date, default: Date.now }
     }]
 });
+
+// Auto-generate admission number before saving
+studentSchema.pre('save', async function(next) {
+    // Only generate if the student doesn't already have one
+    if (!this.admissionNumber) {
+        try {
+            // 1. Get the current year dynamically
+            const currentYear = new Date().getFullYear().toString();
+            const prefix = `DIS/${currentYear}/`;
+
+            // 2. Find the LAST student admitted in this specific year
+            const lastStudent = await this.constructor.findOne({
+                admissionNumber: { $regex: `^${prefix}` } // Looks for "DIS/2025/"
+            }).sort({ admissionNumber: -1 }).limit(1);
+
+            let nextNumber = 1;
+
+            if (lastStudent && lastStudent.admissionNumber) {
+                // 3. Extract the last 3 digits (e.g., "DIS/2025/005" -> split by "/" -> take index 2 -> "005")
+                const parts = lastStudent.admissionNumber.split('/');
+                const lastNumber = parseInt(parts[2], 10);
+                
+                // If successfully parsed, add 1
+                if (!isNaN(lastNumber)) {
+                    nextNumber = lastNumber + 1;
+                }
+            }
+
+            // 4. Pad the number with leading zeros (1 becomes "001", 15 becomes "015")
+            const paddedNumber = String(nextNumber).padStart(3, '0');
+            
+            // 5. Combine to create the final format: DIS/2025/001
+            this.admissionNumber = `${prefix}${paddedNumber}`;
+
+            next(); // Continue saving the student
+        } catch (error) {
+            return next(error); // Stop if there's a database error
+        }
+    } else {
+        next(); // If already has a number, just save
+    }
+});
+
+module.exports = mongoose.model('Student', studentSchema);
 
 const questionSchema = new mongoose.Schema({
     classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class', required: true },
@@ -397,6 +443,35 @@ const Term = mongoose.model('Term', termSchema);
 const GradingSystem = mongoose.model('GradingSystem', gradingSystemSchema);
 const ContinuousAssessment = mongoose.model('ContinuousAssessment', continuousAssessmentSchema);
 const PrincipalComment = mongoose.model('PrincipalComment', principalCommentSchema);
+
+// ===================================================================
+// *** ADMISSION NUMBER GENERATOR ***
+// ===================================================================
+
+const generateAdmissionNumber = async () => {
+    const currentYear = new Date().getFullYear();
+    const prefix = 'DIS';
+    
+    const pattern = new RegExp(`^${prefix}\\/${currentYear}\\/\\d{3}$`);
+    
+    const lastStudent = await Student.findOne({ admissionNumber: pattern })
+        .sort({ admissionNumber: -1 })
+        .limit(1)
+        .select('admissionNumber');
+    
+    let nextNumber = 1;
+    
+    if (lastStudent) {
+        const parts = lastStudent.admissionNumber.split('/');
+        const lastNumber = parseInt(parts[2], 10);
+        nextNumber = lastNumber + 1;
+    }
+    
+    const formattedNumber = nextNumber.toString().padStart(3, '0');
+    
+    return `${prefix}/${currentYear}/${formattedNumber}`;
+};
+
 
 // 6. Authentication Middleware
 const authenticateToken = (req, res, next) => {
@@ -1442,15 +1517,53 @@ app.get('/students/:id', authenticateToken, async (req, res) => {
 
 app.post('/students', authenticateToken, async (req, res) => {
     try {
-        const student = new Student(req.body);
+        // Auto-generate admission number
+        const admissionNumber = await generateAdmissionNumber();
+        
+        // Ignore any admissionNumber sent in the request body
+        const { admissionNumber: _, ...studentDataWithoutAdmission } = req.body;
+        
+        const studentData = {
+            ...studentDataWithoutAdmission,
+            admissionNumber  // Use auto-generated admission number
+        };
+        
+        const student = new Student(studentData);
         await student.save();
 
         if (student.classId) {
             await Class.findByIdAndUpdate(student.classId, { $push: { students: student._id } });
         }
 
-        res.status(201).json({ success: true, data: student });
+        res.status(201).json({ 
+            success: true, 
+            data: student,
+            message: `Student registered with admission number: ${admissionNumber}`
+        });
     } catch (error) {
+        // Handle duplicate admission number error (race condition)
+        if (error.code === 11000 && error.keyPattern && error.keyPattern.admissionNumber) {
+            try {
+                const admissionNumber = await generateAdmissionNumber();
+                const { admissionNumber: _, ...studentDataWithoutAdmission } = req.body;
+                
+                const studentData = { ...studentDataWithoutAdmission, admissionNumber };
+                const student = new Student(studentData);
+                await student.save();
+
+                if (student.classId) {
+                    await Class.findByIdAndUpdate(student.classId, { $push: { students: student._id } });
+                }
+
+                return res.status(201).json({ 
+                    success: true, 
+                    data: student,
+                    message: `Student registered with admission number: ${admissionNumber}`
+                });
+            } catch (retryError) {
+                return res.status(500).json({ success: false, message: 'Failed to generate unique admission number. Please try again.' });
+            }
+        }
         res.status(500).json({ success: false, message: error.message });
     }
 });
