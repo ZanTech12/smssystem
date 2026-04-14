@@ -154,11 +154,9 @@ classSchema.pre('save', async function () {
     }
 });
 
-
 const studentSchema = new mongoose.Schema({
     firstName: { type: String, required: true },
     lastName: { type: String, required: true },
-    // Required is removed so CSV uploads don't crash before this number is generated
     admissionNumber: { type: String, unique: true, index: true }, 
     classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class' },
     gender: { type: String, enum: ['Male', 'Female', 'Other'] },
@@ -173,48 +171,39 @@ const studentSchema = new mongoose.Schema({
     }]
 });
 
-// Auto-generate admission number before saving
-studentSchema.pre('save', async function(next) {
+// Auto-generate admission number before saving (Mongoose v7+ compatible)
+studentSchema.pre('save', async function() {
     // Only generate if the student doesn't already have one
     if (!this.admissionNumber) {
-        try {
-            // 1. Get the current year dynamically
-            const currentYear = new Date().getFullYear().toString();
-            const prefix = `DIS/${currentYear}/`;
+        // 1. Get the current year dynamically
+        const currentYear = new Date().getFullYear().toString();
+        const prefix = `DIS/${currentYear}/`;
 
-            // 2. Find the LAST student admitted in this specific year
-            const lastStudent = await this.constructor.findOne({
-                admissionNumber: { $regex: `^${prefix}` } // Looks for "DIS/2025/"
-            }).sort({ admissionNumber: -1 }).limit(1);
+        // 2. Find the LAST student admitted in this specific year
+        const lastStudent = await this.constructor.findOne({
+            admissionNumber: { $regex: `^${prefix}` } // Looks for "DIS/2025/"
+        }).sort({ admissionNumber: -1 }).limit(1);
 
-            let nextNumber = 1;
+        let nextNumber = 1;
 
-            if (lastStudent && lastStudent.admissionNumber) {
-                // 3. Extract the last 3 digits (e.g., "DIS/2025/005" -> split by "/" -> take index 2 -> "005")
-                const parts = lastStudent.admissionNumber.split('/');
-                const lastNumber = parseInt(parts[2], 10);
-                
-                // If successfully parsed, add 1
-                if (!isNaN(lastNumber)) {
-                    nextNumber = lastNumber + 1;
-                }
-            }
-
-            // 4. Pad the number with leading zeros (1 becomes "001", 15 becomes "015")
-            const paddedNumber = String(nextNumber).padStart(3, '0');
+        if (lastStudent && lastStudent.admissionNumber) {
+            // 3. Extract the last 3 digits (e.g., "DIS/2025/005" -> split by "/" -> take index 2 -> "005")
+            const parts = lastStudent.admissionNumber.split('/');
+            const lastNumber = parseInt(parts[2], 10);
             
-            // 5. Combine to create the final format: DIS/2025/001
-            this.admissionNumber = `${prefix}${paddedNumber}`;
-
-            next(); // Continue saving the student
-        } catch (error) {
-            return next(error); // Stop if there's a database error
+            // If successfully parsed, add 1
+            if (!isNaN(lastNumber)) {
+                nextNumber = lastNumber + 1;
+            }
         }
-    } else {
-        next(); // If already has a number, just save
+
+        // 4. Pad the number with leading zeros (1 becomes "001", 15 becomes "015")
+        const paddedNumber = String(nextNumber).padStart(3, '0');
+        
+        // 5. Combine to create the final format: DIS/2025/001
+        this.admissionNumber = `${prefix}${paddedNumber}`;
     }
 });
-
 module.exports = mongoose.model('Student', studentSchema);
 
 const questionSchema = new mongoose.Schema({
