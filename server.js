@@ -76,6 +76,61 @@ const teacherSchema = new mongoose.Schema({
     subjects: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Subject' }]
 });
 
+// ===================================================================
+// *** CLASS TEACHER COMMENT SCHEMA ***
+// ===================================================================
+const classTeacherCommentSchema = new mongoose.Schema({
+    student_id: { 
+        type: mongoose.Schema.Types.ObjectId, 
+        ref: 'Student', 
+        required: true 
+    },
+    class_id: { 
+        type: mongoose.Schema.Types.ObjectId, 
+        ref: 'Class', 
+        required: true 
+    },
+    teacher_id: { 
+        type: mongoose.Schema.Types.ObjectId, 
+        ref: 'Teacher', 
+        required: true 
+    },
+    comment: { 
+        type: String, 
+        required: true,
+        trim: true 
+    },
+    term: { 
+        type: String, 
+        required: true,
+        trim: true
+    },
+    session: { 
+        type: String, 
+        required: true,
+        trim: true
+    },
+    isActive: { 
+        type: Boolean, 
+        default: true 
+    }
+}, { 
+    timestamps: true  // This adds createdAt and updatedAt automatically
+});
+
+// Prevent duplicate comments for same student/class/term/session
+classTeacherCommentSchema.index({ 
+    student_id: 1, 
+    class_id: 1, 
+    term: 1, 
+    session: 1 
+}, { unique: true });
+
+classTeacherCommentSchema.index({ class_id: 1, term: 1, session: 1 });
+// ===================================================================
+// *** END OF CLASS TEACHER COMMENT SCHEMA ***
+// ===================================================================
+
 const subjectSchema = new mongoose.Schema({
     name: { type: String, required: true },
     code: { type: String, required: true, unique: true },
@@ -415,6 +470,58 @@ principalCommentSchema.index({
 
 
 // ===================================================================
+// *** TEACHER COMMENT SCHEMA ***
+// ===================================================================
+const teacherCommentSchema = new mongoose.Schema({
+    studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Student', required: true },
+    classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class', required: true },
+    subjectId: { type: mongoose.Schema.Types.ObjectId, ref: 'Subject', required: true },
+    teacherId: { type: mongoose.Schema.Types.ObjectId, ref: 'Teacher', required: true },
+    termId: { type: mongoose.Schema.Types.ObjectId, ref: 'Term', required: true },
+    sessionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Session', required: true },
+    comment: { type: String, required: true, trim: true },
+    effortRating: { 
+        type: String, 
+        enum: ['excellent', 'very_good', 'good', 'fair', 'poor', ''],
+        default: ''
+    },
+    behaviourRating: { 
+        type: String, 
+        enum: ['excellent', 'very_good', 'good', 'fair', 'poor', ''],
+        default: ''
+    },
+    status: { 
+        type: String, 
+        enum: ['draft', 'submitted', 'approved'], 
+        default: 'draft' 
+    },
+    submittedAt: { type: Date },
+    approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
+    approvedAt: { type: Date },
+    isActive: { type: Boolean, default: true }
+}, { 
+    timestamps: true,
+    toJSON: { virtuals: true },
+    toObject: { virtuals: true }
+});
+
+// Prevent duplicate comments for same student/class/subject/term/session
+teacherCommentSchema.index({ 
+    studentId: 1, 
+    classId: 1, 
+    subjectId: 1, 
+    termId: 1, 
+    sessionId: 1 
+}, { unique: true });
+
+teacherCommentSchema.index({ teacherId: 1, status: 1 });
+teacherCommentSchema.index({ classId: 1, subjectId: 1, termId: 1, sessionId: 1 });
+// ===================================================================
+// *** END OF TEACHER COMMENT SCHEMA ***
+// ===================================================================
+
+
+// ===================================================================
 // *** END OF GRADING SYSTEM SCHEMAS ***
 // ===================================================================
 
@@ -434,6 +541,8 @@ const Term = mongoose.model('Term', termSchema);
 const GradingSystem = mongoose.model('GradingSystem', gradingSystemSchema);
 const ContinuousAssessment = mongoose.model('ContinuousAssessment', continuousAssessmentSchema);
 const PrincipalComment = mongoose.model('PrincipalComment', principalCommentSchema);
+const TeacherComment = mongoose.model('TeacherComment', teacherCommentSchema);
+const ClassTeacherComment = mongoose.model('ClassTeacherComment', classTeacherCommentSchema);
 
 // ===================================================================
 // *** ADMISSION NUMBER GENERATOR ***
@@ -1367,12 +1476,20 @@ app.delete('/classes/:id', authenticateToken, async (req, res) => {
 
 app.get('/classes/teacher/:teacherId', authenticateToken, async (req, res) => {
     try {
+        if (req.user.role === 'teacher' && req.user.id !== req.params.teacherId) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied.' 
+            });
+        }
+
         const classes = await Class.find({
             teacherId: req.params.teacherId,
             isActive: true
         })
             .populate('subjects', 'name code')
-            .sort({ name: 1 });
+            .populate('students', 'firstName lastName admissionNumber gender')
+            .sort({ name: 1, section: 1 });
 
         res.json({
             success: true,
@@ -1558,6 +1675,269 @@ app.post('/students', authenticateToken, async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 });
+
+// ===================================================================
+// *** CLASS TEACHER COMMENTS ROUTES ***
+// ===================================================================
+
+// GET - Get all class teacher comments (admin view with filters)
+app.get('/class-teacher-comments', authenticateToken, async (req, res) => {
+    try {
+        const { classId, class_id, term, session, studentId, student_id, teacherId, teacher_id } = req.query;
+        const query = { isActive: true };
+
+        // Support both naming conventions
+        if (classId || class_id) query.class_id = classId || class_id;
+        if (studentId || student_id) query.student_id = studentId || student_id;
+        if (teacherId || teacher_id) query.teacher_id = teacherId || teacher_id;
+        if (term) query.term = term;
+        if (session) query.session = session;
+
+        // Teachers can only see their own comments
+        if (req.user.role === 'teacher') {
+            query.teacher_id = req.user.id;
+        }
+
+        const comments = await ClassTeacherComment.find(query)
+            .populate('student_id', 'firstName lastName admissionNumber gender')
+            .populate('class_id', 'name level section')
+            .populate('teacher_id', 'firstName lastName')
+            .sort({ updatedAt: -1 });
+
+        res.json({ success: true, data: comments });
+    } catch (error) {
+        console.error('[CLASS TEACHER COMMENTS] Error fetching comments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Get comments by class (used by MyStudents component)
+app.get('/class-teacher-comments/class/:classId', authenticateToken, async (req, res) => {
+    try {
+        const { classId } = req.params;
+        const { term, session } = req.query;
+
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const query = { class_id: classId, isActive: true };
+
+        // Teachers can only see their own comments
+        if (req.user.role === 'teacher') {
+            query.teacher_id = req.user.id;
+        }
+
+        // Filter by term and session if provided
+        if (term) query.term = term;
+        if (session) query.session = session;
+
+        const comments = await ClassTeacherComment.find(query)
+            .populate('student_id', 'firstName lastName admissionNumber gender')
+            .populate('class_id', 'name level section')
+            .populate('teacher_id', 'firstName lastName')
+            .sort({ 'student_id.lastName': 1, 'student_id.firstName': 1 });
+
+        res.json({ success: true, data: comments });
+    } catch (error) {
+        console.error('[CLASS TEACHER COMMENTS] Error fetching class comments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Get comment for a specific student
+app.get('/class-teacher-comments/student/:studentId', authenticateToken, async (req, res) => {
+    try {
+        const { studentId } = req.params;
+        const { class_id, term, session } = req.query;
+
+        const query = { student_id: studentId, isActive: true };
+
+        if (class_id) query.class_id = class_id;
+        if (term) query.term = term;
+        if (session) query.session = session;
+
+        // Teachers can only see their own comments
+        if (req.user.role === 'teacher') {
+            query.teacher_id = req.user.id;
+        }
+
+        const comments = await ClassTeacherComment.find(query)
+            .populate('student_id', 'firstName lastName admissionNumber')
+            .populate('class_id', 'name level section')
+            .populate('teacher_id', 'firstName lastName')
+            .sort({ createdAt: -1 });
+
+        res.json({ success: true, data: comments });
+    } catch (error) {
+        console.error('[CLASS TEACHER COMMENTS] Error fetching student comments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST - Create class teacher comment
+app.post('/class-teacher-comments', authenticateToken, async (req, res) => {
+    try {
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const { student_id, class_id, teacher_id, comment, term, session } = req.body;
+
+        // Validate required fields
+        if (!student_id || !class_id || !comment || !term || !session) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Student, Class, Comment, Term, and Session are required.' 
+            });
+        }
+
+        // Determine teacher_id
+        const finalTeacherId = teacher_id || req.user.id;
+
+        // For teachers, verify they are the class teacher
+        if (req.user.role === 'teacher') {
+            const classData = await Class.findById(class_id);
+            if (!classData) {
+                return res.status(404).json({ success: false, message: 'Class not found.' });
+            }
+            
+            // Check if teacher is assigned as class teacher
+            if (classData.teacherId.toString() !== req.user.id) {
+                return res.status(403).json({ 
+                    success: false, 
+                    message: 'Access denied. You are not the class teacher for this class.' 
+                });
+            }
+        }
+
+        // Validate student exists and is in the class
+        const student = await Student.findOne({ _id: student_id, classId: class_id });
+        if (!student) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Student not found or not enrolled in this class.' 
+            });
+        }
+
+        // Check for existing comment (upsert by unique index)
+        const existingComment = await ClassTeacherComment.findOne({
+            student_id,
+            class_id,
+            term,
+            session
+        });
+
+        if (existingComment) {
+            existingComment.comment = comment;
+            existingComment.teacher_id = finalTeacherId;
+            await existingComment.save();
+            await existingComment.populate(['student_id', 'class_id', 'teacher_id']);
+
+            return res.json({
+                success: true,
+                message: 'Comment updated successfully',
+                data: existingComment
+            });
+        }
+
+        // Create new comment
+        const newComment = new ClassTeacherComment({
+            student_id,
+            class_id,
+            teacher_id: finalTeacherId,
+            comment,
+            term,
+            session
+        });
+
+        await newComment.save();
+        await newComment.populate(['student_id', 'class_id', 'teacher_id']);
+
+        res.status(201).json({
+            success: true,
+            message: 'Comment created successfully',
+            data: newComment
+        });
+    } catch (error) {
+        console.error('[CLASS TEACHER COMMENTS] Error creating comment:', error);
+        if (error.code === 11000) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Comment already exists for this student in this term and session.' 
+            });
+        }
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// PUT - Update class teacher comment
+app.put('/class-teacher-comments/:id', authenticateToken, async (req, res) => {
+    try {
+        const comment = await ClassTeacherComment.findById(req.params.id);
+
+        if (!comment) {
+            return res.status(404).json({ success: false, message: 'Comment not found' });
+        }
+
+        // Teachers can only update their own comments
+        if (req.user.role === 'teacher' && comment.teacher_id.toString() !== req.user.id) {
+            return res.status(403).json({ success: false, message: 'You can only update your own comments.' });
+        }
+
+        const { comment: newComment, term, session } = req.body;
+
+        if (newComment !== undefined) comment.comment = newComment;
+        if (term !== undefined) comment.term = term;
+        if (session !== undefined) comment.session = session;
+
+        await comment.save();
+        await comment.populate(['student_id', 'class_id', 'teacher_id']);
+
+        res.json({
+            success: true,
+            message: 'Comment updated successfully',
+            data: comment
+        });
+    } catch (error) {
+        console.error('[CLASS TEACHER COMMENTS] Error updating comment:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// DELETE - Delete class teacher comment (soft delete)
+app.delete('/class-teacher-comments/:id', authenticateToken, async (req, res) => {
+    try {
+        const comment = await ClassTeacherComment.findById(req.params.id);
+
+        if (!comment) {
+            return res.status(404).json({ success: false, message: 'Comment not found' });
+        }
+
+        // Teachers can only delete their own comments
+        if (req.user.role === 'teacher') {
+            if (comment.teacher_id.toString() !== req.user.id) {
+                return res.status(403).json({ success: false, message: 'You can only delete your own comments.' });
+            }
+        }
+
+        // Soft delete
+        comment.isActive = false;
+        await comment.save();
+
+        res.json({ 
+            success: true, 
+            message: 'Comment deleted successfully' 
+        });
+    } catch (error) {
+        console.error('[CLASS TEACHER COMMENTS] Error deleting comment:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// ===================================================================
+// *** END OF CLASS TEACHER COMMENTS ROUTES ***
+// ===================================================================
 
 app.put('/students/:id', authenticateToken, async (req, res) => {
     try {
@@ -4372,7 +4752,7 @@ app.delete('/test-results/student/:studentId/all', authenticateToken, isTeacherO
         });
     }
 });
-('/test-results/delete-all', authenticateToken, isTeacherOrAdmin, async (req, res) => {
+app.delete('/test-results/delete-all', authenticateToken, isTeacherOrAdmin, async (req, res) => {
     try {
         console.log('[DELETE ALL TEST RESULTS] Attempting to delete all test results in the system');
 
@@ -4428,7 +4808,6 @@ app.delete('/test-results/student/:studentId/all', authenticateToken, isTeacherO
         });
     }
 });
-
 // ===================================================================
 // *** ADMIN UTILITY ROUTES ***
 // ===================================================================
@@ -8273,6 +8652,1012 @@ app.delete('/principal-comments/:id', authenticateToken, async (req, res) => {
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
+
+// ===================================================================
+// *** TEACHER COMMENTS ROUTES ***
+// ===================================================================
+
+// GET - Get all teacher comments (admin view with filters)
+app.get('/teacher-comments', authenticateToken, async (req, res) => {
+    try {
+        const { 
+            classId, subjectId, teacherId, studentId, 
+            termId, sessionId, status, search,
+            page = 1, limit = 50 
+        } = req.query;
+
+        const query = { isActive: true };
+
+        // Role-based filtering
+        if (req.user.role === 'teacher') {
+            query.teacherId = req.user.id;
+        } else if (!['admin'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        // Apply filters
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (teacherId && req.user.role === 'admin') query.teacherId = teacherId;
+        if (studentId) query.studentId = studentId;
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+        if (status) query.status = status;
+
+        // Search filter
+        let searchFilter = {};
+        if (search) {
+            const students = await Student.find({
+                $or: [
+                    { firstName: { $regex: search, $options: 'i' } },
+                    { lastName: { $regex: search, $options: 'i' } },
+                    { admissionNumber: { $regex: search, $options: 'i' } }
+                ]
+            }).select('_id');
+            
+            const studentIds = students.map(s => s._id);
+            if (studentIds.length > 0) {
+                searchFilter = { studentId: { $in: studentIds } };
+            } else {
+                // No students match search, return empty
+                return res.json({
+                    success: true,
+                    data: [],
+                    pagination: { page: 1, limit: parseInt(limit), total: 0, pages: 0 }
+                });
+            }
+        }
+
+        const finalQuery = { ...query, ...searchFilter };
+        const skip = (page - 1) * limit;
+
+        const [comments, total] = await Promise.all([
+            TeacherComment.find(finalQuery)
+                .populate('studentId', 'firstName lastName admissionNumber gender')
+                .populate('classId', 'name level section')
+                .populate('subjectId', 'name code')
+                .populate('teacherId', 'firstName lastName')
+                .populate('termId', 'name')
+                .populate('sessionId', 'name')
+                .populate('approvedBy', 'name')
+                .sort({ updatedAt: -1 })
+                .skip(skip)
+                .limit(parseInt(limit)),
+            TeacherComment.countDocuments(finalQuery)
+        ]);
+
+        // Format the response
+        const formattedComments = comments.map(c => ({
+            id: c._id,
+            studentId: c.studentId,
+            studentName: c.studentId ? `${c.studentId.firstName} ${c.studentId.lastName}` : 'Unknown',
+            admissionNumber: c.studentId ? c.studentId.admissionNumber : '',
+            classId: c.classId,
+            className: c.classId ? `${c.classId.name} ${c.classId.section || ''}`.trim() : 'Unknown',
+            classLevel: c.classId ? c.classId.level : '',
+            subjectId: c.subjectId,
+            subjectName: c.subjectId ? c.subjectId.name : 'Unknown',
+            subjectCode: c.subjectId ? c.subjectId.code : '',
+            teacherId: c.teacherId,
+            teacherName: c.teacherId ? `${c.teacherId.firstName} ${c.teacherId.lastName}` : 'Unknown',
+            termId: c.termId,
+            termName: c.termId ? c.termId.name : '',
+            sessionId: c.sessionId,
+            sessionName: c.sessionId ? c.sessionId.name : '',
+            comment: c.comment,
+            effortRating: c.effortRating,
+            behaviourRating: c.behaviourRating,
+            status: c.status,
+            submittedAt: c.submittedAt,
+            approvedBy: c.approvedBy,
+            approvedAt: c.approvedAt,
+            createdAt: c.createdAt,
+            updatedAt: c.updatedAt
+        }));
+
+        res.json({
+            success: true,
+            data: formattedComments,
+            pagination: {
+                page: parseInt(page),
+                limit: parseInt(limit),
+                total,
+                pages: Math.ceil(total / limit)
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error fetching comments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Get comments by class
+app.get('/teacher-comments/class/:classId', authenticateToken, async (req, res) => {
+    try {
+        const { classId } = req.params;
+        const { subjectId, termId, sessionId, status } = req.query;
+
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const query = { classId, isActive: true };
+
+        if (req.user.role === 'teacher') {
+            query.teacherId = req.user.id;
+        }
+        if (subjectId) query.subjectId = subjectId;
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+        if (status) query.status = status;
+
+        const comments = await TeacherComment.find(query)
+            .populate('studentId', 'firstName lastName admissionNumber gender')
+            .populate('subjectId', 'name code')
+            .populate('teacherId', 'firstName lastName')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name')
+            .sort({ 'studentId.lastName': 1, 'studentId.firstName': 1, 'subjectId.name': 1 });
+
+        // Group by student for easier frontend display
+        const groupedByStudent = {};
+        comments.forEach(c => {
+            const studentId = c.studentId._id.toString();
+            if (!groupedByStudent[studentId]) {
+                groupedByStudent[studentId] = {
+                    studentId: c.studentId._id,
+                    studentName: `${c.studentId.firstName} ${c.studentId.lastName}`,
+                    admissionNumber: c.studentId.admissionNumber,
+                    gender: c.studentId.gender,
+                    comments: []
+                };
+            }
+            groupedByStudent[studentId].comments.push({
+                id: c._id,
+                subjectId: c.subjectId._id,
+                subjectName: c.subjectId.name,
+                subjectCode: c.subjectId.code,
+                teacherName: `${c.teacherId.firstName} ${c.teacherId.lastName}`,
+                comment: c.comment,
+                effortRating: c.effortRating,
+                behaviourRating: c.behaviourRating,
+                status: c.status
+            });
+        });
+
+        res.json({
+            success: true,
+            data: Object.values(groupedByStudent),
+            summary: {
+                totalStudents: Object.keys(groupedByStudent).length,
+                totalComments: comments.length,
+                byStatus: {
+                    draft: comments.filter(c => c.status === 'draft').length,
+                    submitted: comments.filter(c => c.status === 'submitted').length,
+                    approved: comments.filter(c => c.status === 'approved').length
+                }
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error fetching class comments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Get comments by student (for report card)
+app.get('/teacher-comments/student/:studentId', authenticateToken, async (req, res) => {
+    try {
+        const { studentId } = req.params;
+        const { classId, termId, sessionId, status } = req.query;
+
+        // Students can only view their own comments
+        if (req.user.role === 'student' && req.user.id !== studentId) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const query = { studentId, isActive: true };
+
+        // Only show approved comments to students
+        if (req.user.role === 'student') {
+            query.status = 'approved';
+        } else if (status) {
+            query.status = status;
+        }
+
+        if (classId) query.classId = classId;
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+
+        const comments = await TeacherComment.find(query)
+            .populate('subjectId', 'name code')
+            .populate('teacherId', 'firstName lastName')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name')
+            .sort({ 'subjectId.name': 1 });
+
+        res.json({
+            success: true,
+            data: comments.map(c => ({
+                id: c._id,
+                subjectId: c.subjectId._id,
+                subjectName: c.subjectId.name,
+                subjectCode: c.subjectId.code,
+                teacherName: `${c.teacherId.firstName} ${c.teacherId.lastName}`,
+                comment: c.comment,
+                effortRating: c.effortRating,
+                behaviourRating: c.behaviourRating,
+                status: c.status,
+                termName: c.termId ? c.termId.name : '',
+                sessionName: c.sessionId ? c.sessionId.name : ''
+            }))
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error fetching student comments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Get single teacher comment
+app.get('/teacher-comments/:id', authenticateToken, async (req, res) => {
+    try {
+        const comment = await TeacherComment.findById(req.params.id)
+            .populate('studentId', 'firstName lastName admissionNumber gender classId')
+            .populate('classId', 'name level section')
+            .populate('subjectId', 'name code')
+            .populate('teacherId', 'firstName lastName')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name')
+            .populate('approvedBy', 'name');
+
+        if (!comment) {
+            return res.status(404).json({ success: false, message: 'Comment not found' });
+        }
+
+        // Teachers can only view their own comments
+        if (req.user.role === 'teacher' && comment.teacherId._id.toString() !== req.user.id) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        res.json({ success: true, data: comment });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error fetching comment:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST - Create teacher comment
+app.post('/teacher-comments', authenticateToken, async (req, res) => {
+    try {
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const { 
+            studentId, classId, subjectId, termId, sessionId,
+            comment, effortRating, behaviourRating, status
+        } = req.body;
+
+        // Validate required fields
+        if (!studentId || !classId || !subjectId || !termId || !sessionId || !comment) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Student, Class, Subject, Term, Session, and Comment are required.' 
+            });
+        }
+
+        // For teachers, verify assignment
+        if (req.user.role === 'teacher') {
+            const assignment = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: classId,
+                subject_id: subjectId,
+                isActive: true
+            });
+
+            if (!assignment) {
+                return res.status(403).json({ 
+                    success: false, 
+                    message: 'Access denied. You are not assigned to this class and subject combination.' 
+                });
+            }
+        }
+
+        // Validate student exists and is in the class
+        const student = await Student.findOne({ _id: studentId, classId });
+        if (!student) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Student not found or not enrolled in this class.' 
+            });
+        }
+
+        // Validate effort and behaviour ratings
+        const validRatings = ['excellent', 'very_good', 'good', 'fair', 'poor', ''];
+        if (effortRating && !validRatings.includes(effortRating)) {
+            return res.status(400).json({ success: false, message: 'Invalid effort rating.' });
+        }
+        if (behaviourRating && !validRatings.includes(behaviourRating)) {
+            return res.status(400).json({ success: false, message: 'Invalid behaviour rating.' });
+        }
+
+        // Check for existing comment (upsert)
+        const existingComment = await TeacherComment.findOne({
+            studentId,
+            classId,
+            subjectId,
+            termId,
+            sessionId
+        });
+
+        if (existingComment) {
+            // Cannot modify approved comments
+            if (existingComment.status === 'approved') {
+                return res.status(400).json({ 
+                    success: false, 
+                    message: 'Cannot modify approved comment. Contact admin to make changes.' 
+                });
+            }
+
+            // Update existing
+            existingComment.comment = comment;
+            existingComment.effortRating = effortRating || '';
+            existingComment.behaviourRating = behaviourRating || '';
+            existingComment.status = status === 'submitted' ? 'submitted' : 'draft';
+            
+            if (status === 'submitted') {
+                existingComment.submittedAt = new Date();
+            }
+
+            if (req.user.role === 'teacher') {
+                existingComment.teacherId = req.user.id;
+            }
+
+            await existingComment.save();
+            await existingComment.populate(['studentId', 'classId', 'subjectId', 'teacherId', 'termId', 'sessionId']);
+
+            return res.json({
+                success: true,
+                message: 'Comment updated successfully',
+                data: existingComment
+            });
+        }
+
+        // Create new comment
+        const teacherId = req.user.role === 'teacher' ? req.user.id : req.body.teacherId;
+        
+        if (!teacherId) {
+            return res.status(400).json({ success: false, message: 'Teacher ID is required.' });
+        }
+
+        const newComment = new TeacherComment({
+            studentId,
+            classId,
+            subjectId,
+            teacherId,
+            termId,
+            sessionId,
+            comment,
+            effortRating: effortRating || '',
+            behaviourRating: behaviourRating || '',
+            status: status === 'submitted' ? 'submitted' : 'draft',
+            submittedAt: status === 'submitted' ? new Date() : null
+        });
+
+        await newComment.save();
+        await newComment.populate(['studentId', 'classId', 'subjectId', 'teacherId', 'termId', 'sessionId']);
+
+        res.status(201).json({
+            success: true,
+            message: 'Comment created successfully',
+            data: newComment
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error creating comment:', error);
+        if (error.code === 11000) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Comment already exists for this student and subject in this term.' 
+            });
+        }
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST - Bulk create/update teacher comments
+app.post('/teacher-comments/bulk', authenticateToken, async (req, res) => {
+    try {
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const { classId, subjectId, termId, sessionId, comments } = req.body;
+
+        if (!classId || !subjectId || !termId || !sessionId) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Class, Subject, Term, and Session are required.' 
+            });
+        }
+
+        if (!comments || !Array.isArray(comments) || comments.length === 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Comments array is required.' 
+            });
+        }
+
+        // For teachers, verify assignment
+        if (req.user.role === 'teacher') {
+            const assignment = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: classId,
+                subject_id: subjectId,
+                isActive: true
+            });
+
+            if (!assignment) {
+                return res.status(403).json({ 
+                    success: false, 
+                    message: 'Access denied. You are not assigned to this class and subject combination.' 
+                });
+            }
+        }
+
+        // Get all students in this class for validation
+        const classStudents = await Student.find({ classId }).select('_id');
+        const classStudentIds = new Set(classStudents.map(s => s._id.toString()));
+
+        const results = [];
+        const errors = [];
+        let createdCount = 0;
+        let updatedCount = 0;
+        let skippedCount = 0;
+
+        for (const item of comments) {
+            try {
+                if (!item.studentId) {
+                    errors.push({ studentId: 'missing', message: 'Student ID is required' });
+                    continue;
+                }
+
+                // Verify student belongs to this class
+                if (!classStudentIds.has(item.studentId.toString())) {
+                    errors.push({ studentId: item.studentId, message: 'Student not in this class' });
+                    skippedCount++;
+                    continue;
+                }
+
+                // Check for existing approved comment
+                const existingApproved = await TeacherComment.findOne({
+                    studentId: item.studentId,
+                    classId,
+                    subjectId,
+                    termId,
+                    sessionId,
+                    status: 'approved'
+                });
+
+                if (existingApproved) {
+                    errors.push({ studentId: item.studentId, message: 'Comment already approved - cannot modify' });
+                    skippedCount++;
+                    continue;
+                }
+
+                const existingComment = await TeacherComment.findOne({
+                    studentId: item.studentId,
+                    classId,
+                    subjectId,
+                    termId,
+                    sessionId
+                });
+
+                if (existingComment) {
+                    existingComment.comment = item.comment || '';
+                    existingComment.effortRating = item.effortRating || '';
+                    existingComment.behaviourRating = item.behaviourRating || '';
+                    existingComment.status = 'draft';
+                    if (req.user.role === 'teacher') existingComment.teacherId = req.user.id;
+                    await existingComment.save();
+                    updatedCount++;
+                    results.push({ studentId: item.studentId, action: 'updated' });
+                } else {
+                    const teacherId = req.user.role === 'teacher' ? req.user.id : item.teacherId;
+                    
+                    const newComment = new TeacherComment({
+                        studentId: item.studentId,
+                        classId,
+                        subjectId,
+                        teacherId,
+                        termId,
+                        sessionId,
+                        comment: item.comment || '',
+                        effortRating: item.effortRating || '',
+                        behaviourRating: item.behaviourRating || '',
+                        status: 'draft'
+                    });
+                    await newComment.save();
+                    createdCount++;
+                    results.push({ studentId: item.studentId, action: 'created' });
+                }
+            } catch (error) {
+                errors.push({ studentId: item.studentId, message: error.message });
+            }
+        }
+
+        res.json({
+            success: true,
+            message: `Bulk comment operation completed`,
+            data: {
+                summary: {
+                    total: comments.length,
+                    created: createdCount,
+                    updated: updatedCount,
+                    skipped: skippedCount,
+                    errors: errors.length
+                },
+                results,
+                errors: errors.length > 0 ? errors : undefined
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error bulk creating comments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// PUT - Update teacher comment
+app.put('/teacher-comments/:id', authenticateToken, async (req, res) => {
+    try {
+        const comment = await TeacherComment.findById(req.params.id);
+
+        if (!comment) {
+            return res.status(404).json({ success: false, message: 'Comment not found' });
+        }
+
+        // Teachers can only update their own comments
+        if (req.user.role === 'teacher' && comment.teacherId.toString() !== req.user.id) {
+            return res.status(403).json({ success: false, message: 'You can only update your own comments.' });
+        }
+
+        // Cannot modify approved comments
+        if (comment.status === 'approved') {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Cannot modify approved comment. Contact admin to make changes.' 
+            });
+        }
+
+        const { comment: newComment, effortRating, behaviourRating, status } = req.body;
+
+        // Validate ratings
+        const validRatings = ['excellent', 'very_good', 'good', 'fair', 'poor', ''];
+        if (effortRating !== undefined && !validRatings.includes(effortRating)) {
+            return res.status(400).json({ success: false, message: 'Invalid effort rating.' });
+        }
+        if (behaviourRating !== undefined && !validRatings.includes(behaviourRating)) {
+            return res.status(400).json({ success: false, message: 'Invalid behaviour rating.' });
+        }
+
+        if (newComment !== undefined) comment.comment = newComment;
+        if (effortRating !== undefined) comment.effortRating = effortRating;
+        if (behaviourRating !== undefined) comment.behaviourRating = behaviourRating;
+
+        // Handle status change
+        if (status === 'submitted' && comment.status === 'draft') {
+            comment.status = 'submitted';
+            comment.submittedAt = new Date();
+        }
+
+        await comment.save();
+        await comment.populate(['studentId', 'classId', 'subjectId', 'teacherId', 'termId', 'sessionId']);
+
+        res.json({
+            success: true,
+            message: 'Comment updated successfully',
+            data: comment
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error updating comment:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// DELETE - Delete teacher comment
+app.delete('/teacher-comments/:id', authenticateToken, async (req, res) => {
+    try {
+        const comment = await TeacherComment.findById(req.params.id);
+
+        if (!comment) {
+            return res.status(404).json({ success: false, message: 'Comment not found' });
+        }
+
+        // Teachers can only delete their own comments
+        if (req.user.role === 'teacher') {
+            if (comment.teacherId.toString() !== req.user.id) {
+                return res.status(403).json({ success: false, message: 'You can only delete your own comments.' });
+            }
+            // Cannot delete approved comments
+            if (comment.status === 'approved') {
+                return res.status(400).json({ 
+                    success: false, 
+                    message: 'Cannot delete approved comment. Contact admin.' 
+                });
+            }
+        }
+
+        // Soft delete
+        comment.isActive = false;
+        await comment.save();
+
+        res.json({ 
+            success: true, 
+            message: 'Comment deleted successfully' 
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error deleting comment:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// PUT - Submit comments for approval (by class/subject)
+app.put('/teacher-comments/submit/:classId/:subjectId', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { classId, subjectId } = req.params;
+        const { termId, sessionId } = req.body;
+
+        // Verify teacher assignment
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: req.user.id,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not assigned to this class and subject combination.' 
+            });
+        }
+
+        const query = {
+            teacherId: req.user.id,
+            classId,
+            subjectId,
+            status: 'draft',
+            isActive: true
+        };
+
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+
+        const result = await TeacherComment.updateMany(query, { 
+            status: 'submitted',
+            submittedAt: new Date()
+        });
+
+        res.json({ 
+            success: true, 
+            message: `${result.modifiedCount} comment(s) submitted for approval`,
+            data: {
+                submitted: result.modifiedCount
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error submitting comments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// PUT - Approve teacher comment (admin only)
+app.put('/teacher-comments/:id/approve', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const comment = await TeacherComment.findById(req.params.id);
+
+        if (!comment) {
+            return res.status(404).json({ success: false, message: 'Comment not found' });
+        }
+
+        comment.status = 'approved';
+        comment.approvedBy = req.user.id;
+        comment.approvedAt = new Date();
+        await comment.save();
+
+        await comment.populate(['studentId', 'subjectId', 'teacherId', 'approvedBy']);
+
+        res.json({ 
+            success: true, 
+            message: 'Comment approved',
+            data: comment 
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error approving comment:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// PUT - Unapprove teacher comment (admin only)
+app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const comment = await TeacherComment.findById(req.params.id);
+
+        if (!comment) {
+            return res.status(404).json({ success: false, message: 'Comment not found' });
+        }
+
+        if (comment.status !== 'approved') {
+            return res.status(400).json({ success: false, message: 'Only approved comments can be unapproved.' });
+        }
+
+        comment.status = 'submitted';
+        comment.approvedBy = undefined;
+        comment.approvedAt = undefined;
+        await comment.save();
+
+        await comment.populate(['studentId', 'subjectId', 'teacherId']);
+
+        res.json({ 
+            success: true, 
+            message: 'Comment unapproved successfully',
+            data: comment 
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS] Error unapproving comment:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Teacher's own comments with summary (for teacher dashboard)
+app.get('/teacher/comments/my', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { classId, subjectId, termId, sessionId, status } = req.query;
+
+        const query = { teacherId: req.user.id, isActive: true };
+
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+        if (status) query.status = status;
+
+        const comments = await TeacherComment.find(query)
+            .populate('studentId', 'firstName lastName admissionNumber')
+            .populate('classId', 'name level section')
+            .populate('subjectId', 'name code')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name')
+            .sort({ updatedAt: -1 });
+
+        // Summary by class and subject
+        const summary = {};
+        comments.forEach(c => {
+            const key = `${c.classId._id}-${c.subjectId._id}`;
+            if (!summary[key]) {
+                summary[key] = {
+                    classId: c.classId._id,
+                    className: `${c.classId.name} ${c.classId.section || ''}`.trim(),
+                    subjectId: c.subjectId._id,
+                    subjectName: c.subjectId.name,
+                    total: 0,
+                    draft: 0,
+                    submitted: 0,
+                    approved: 0
+                };
+            }
+            summary[key].total++;
+            summary[key][c.status]++;
+        });
+
+        res.json({
+            success: true,
+            data: comments,
+            summary: Object.values(summary),
+            totalComments: comments.length
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS MY] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Get students for comment entry (teacher's assigned class only)
+app.get('/teacher/comments/:classId/:subjectId/students', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { classId, subjectId } = req.params;
+        const { termId, sessionId } = req.query;
+
+        // Verify teacher assignment
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: req.user.id,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not assigned to this class and subject combination.' 
+            });
+        }
+
+        // Get students in the class
+        const students = await Student.find({ classId })
+            .select('firstName lastName admissionNumber gender')
+            .sort({ lastName: 1, firstName: 1 });
+
+        if (students.length === 0) {
+            return res.json({
+                success: true,
+                data: [],
+                classInfo: null,
+                subjectInfo: null,
+                message: 'No students found in this class.'
+            });
+        }
+
+        // Get class and subject details
+        const classInfo = await Class.findById(classId).select('name level section session');
+        const subjectInfo = await Subject.findById(subjectId).select('name code');
+
+        // Determine term and session
+        let term, session;
+
+        if (termId) {
+            term = await Term.findById(termId);
+        }
+        if (!term) {
+            term = await Term.findOne({ status: 'active', isActive: true });
+        }
+        if (!term) {
+            term = await Term.findOne({ isActive: true }).sort({ startDate: -1 });
+        }
+
+        if (sessionId) {
+            session = await Session.findById(sessionId);
+        }
+        if (!session && term) {
+            session = term.session ? await Session.findById(term.session) : null;
+        }
+        if (!session) {
+            session = await Session.findOne({ isActive: true }).sort({ name: -1 });
+        }
+
+        // Get existing comments for these students
+        const studentIds = students.map(s => s._id);
+        const existingComments = await TeacherComment.find({
+            studentId: { $in: studentIds },
+            classId,
+            subjectId,
+            termId: term ? term._id : null,
+            sessionId: session ? session._id : null
+        });
+
+        // Create a map for quick lookup
+        const commentMap = {};
+        existingComments.forEach(c => {
+            commentMap[c.studentId.toString()] = c;
+        });
+
+        // Combine student data with existing comments
+        const studentsWithComments = students.map(student => {
+            const existing = commentMap[student._id.toString()];
+            return {
+                studentId: student._id,
+                firstName: student.firstName,
+                lastName: student.lastName,
+                admissionNumber: student.admissionNumber,
+                gender: student.gender,
+                existingComment: existing ? {
+                    id: existing._id,
+                    comment: existing.comment,
+                    effortRating: existing.effortRating,
+                    behaviourRating: existing.behaviourRating,
+                    status: existing.status
+                } : null
+            };
+        });
+
+        res.json({
+            success: true,
+            data: studentsWithComments,
+            classInfo,
+            subjectInfo,
+            termInfo: term ? {
+                id: term._id,
+                name: term.name,
+                status: term.status
+            } : null,
+            sessionInfo: session ? {
+                id: session._id,
+                name: session.name
+            } : null,
+            stats: {
+                totalStudents: students.length,
+                withComments: existingComments.length,
+                withoutComments: students.length - existingComments.length
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS STUDENTS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Get teacher comments stats
+app.get('/teacher-comments/stats', authenticateToken, async (req, res) => {
+    try {
+        const { termId, sessionId } = req.query;
+
+        const query = { isActive: true };
+
+        if (req.user.role === 'teacher') {
+            query.teacherId = req.user.id;
+        }
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+
+        const stats = await TeacherComment.aggregate([
+            { $match: query },
+            {
+                $group: {
+                    _id: null,
+                    total: { $sum: 1 },
+                    draft: { $sum: { $cond: [{ $eq: ['$status', 'draft'] }, 1, 0] } },
+                    submitted: { $sum: { $cond: [{ $eq: ['$status', 'submitted'] }, 1, 0] } },
+                    approved: { $sum: { $cond: [{ $eq: ['$status', 'approved'] }, 1, 0] } },
+                    studentsWithComments: { $addToSet: '$studentId' }
+                }
+            }
+        ]);
+
+        const result = stats.length > 0 ? stats[0] : {
+            total: 0,
+            draft: 0,
+            submitted: 0,
+            approved: 0,
+            studentsWithComments: []
+        };
+
+        res.json({
+            success: true,
+            data: {
+                total: result.total,
+                draft: result.draft,
+                submitted: result.submitted,
+                approved: result.approved,
+                uniqueStudents: result.studentsWithComments ? result.studentsWithComments.length : 0
+            }
+        });
+    } catch (error) {
+        console.error('[TEACHER COMMENTS STATS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// ===================================================================
+// *** END OF TEACHER COMMENTS ROUTES ***
+// ===================================================================
 
 // ===================================================================
 // *** REPORT CARD / RESULTS ROUTES ***
