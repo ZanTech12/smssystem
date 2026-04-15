@@ -375,7 +375,7 @@ const continuousAssessmentSchema = new mongoose.Schema({
     grade: { type: String, default: '' },
     remark: { type: String, default: '' },
     
-    // Source tracking - ADD THIS LINE
+    // Source tracking
     sourceTestId: { type: mongoose.Schema.Types.ObjectId, ref: 'Test' },
     
     // Approval status
@@ -390,6 +390,7 @@ const continuousAssessmentSchema = new mongoose.Schema({
 
 continuousAssessmentSchema.index({ 
     studentId: 1, 
+    classId: 1, 
     subjectId: 1, 
     termId: 1, 
     sessionId: 1 
@@ -411,6 +412,7 @@ principalCommentSchema.index({
     termId: 1, 
     sessionId: 1 
 }, { unique: true });
+
 
 // ===================================================================
 // *** END OF GRADING SYSTEM SCHEMAS ***
@@ -6878,6 +6880,8 @@ app.get('/teacher/ca/eligible', authenticateToken, async (req, res) => {
 
 // POST /teacher/ca/push-test-results/:testId
 // Push test results as CA test scores (out of 20)
+// POST /teacher/ca/push-test-results/:testId
+// Push test results as CA test scores OR exam scores
 app.post('/teacher/ca/push-test-results/:testId', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'teacher') {
@@ -6885,10 +6889,12 @@ app.post('/teacher/ca/push-test-results/:testId', authenticateToken, async (req,
         }
 
         const { testId } = req.params;
-        const { classId, subjectId, termId, sessionId, assessments, overwriteTestScore } = req.body;
+        const { 
+            classId, subjectId, termId, sessionId, 
+            assessments, pushType, overwriteTestScore 
+        } = req.body;
         const teacherId = req.user.id;
 
-        // Validate required fields
         if (!classId || !subjectId || !termId || !sessionId || !assessments) {
             return res.status(400).json({
                 success: false,
@@ -6903,7 +6909,7 @@ app.post('/teacher/ca/push-test-results/:testId', authenticateToken, async (req,
             });
         }
 
-        // ========== CRITICAL: Verify teacher assignment ==========
+        // Verify teacher assignment
         const assignment = await TeacherAssignment.findOne({
             teacher_id: teacherId,
             class_id: classId,
@@ -6918,26 +6924,13 @@ app.post('/teacher/ca/push-test-results/:testId', authenticateToken, async (req,
             });
         }
 
-        // Verify test exists and belongs to this class-subject
+        // Verify test exists
         const test = await Test.findById(testId);
         if (!test) {
-            return res.status(404).json({
-                success: false,
-                message: 'Test not found'
-            });
+            return res.status(404).json({ success: false, message: 'Test not found' });
         }
 
-        const testClassId = test.classId?._id || test.classId;
-        const testSubjectId = test.subjectId?._id || test.subjectId;
-
-        if (testClassId?.toString() !== classId || testSubjectId?.toString() !== subjectId) {
-            return res.status(400).json({
-                success: false,
-                message: 'Test does not belong to the specified class and subject'
-            });
-        }
-
-        // Get all students in this class for validation
+        // Get students for validation
         const classStudents = await Student.find({ classId }).select('_id');
         const classStudentIds = new Set(classStudents.map(s => s._id.toString()));
 
@@ -6946,37 +6939,26 @@ app.post('/teacher/ca/push-test-results/:testId', authenticateToken, async (req,
             return Math.min(Math.max(Number(score) || 0, 0), max);
         };
 
-        let created = 0;
-        let updated = 0;
-        let skipped = 0;
+        let created = 0, updated = 0, skipped = 0;
         const errors = [];
 
         for (const item of assessments) {
             try {
-                const { studentId, testScore, noteTakingScore, assignmentScore, examScore } = item;
-
-                if (!studentId) {
+                if (!item.studentId) {
                     errors.push({ studentId: 'missing', message: 'Student ID is required' });
                     continue;
                 }
 
-                // Verify student belongs to this class
-                if (!classStudentIds.has(studentId.toString())) {
-                    errors.push({
-                        studentId,
-                        message: 'Student is not enrolled in this class'
-                    });
+                if (!classStudentIds.has(item.studentId.toString())) {
+                    errors.push({ studentId: item.studentId, message: 'Student not in this class' });
                     skipped++;
                     continue;
                 }
 
-                // Check for existing approved CA - skip these
+                // Skip approved records
                 const existingApproved = await ContinuousAssessment.findOne({
-                    studentId,
-                    classId,
-                    subjectId,
-                    termId,
-                    sessionId,
+                    studentId: item.studentId,
+                    classId, subjectId, termId, sessionId,
                     status: 'approved'
                 });
 
@@ -6985,91 +6967,146 @@ app.post('/teacher/ca/push-test-results/:testId', authenticateToken, async (req,
                     continue;
                 }
 
-                const validatedTestScore = validateScore(testScore, 20);
-                const validatedNoteScore = validateScore(noteTakingScore, 10);
-                const validatedAssignmentScore = validateScore(assignmentScore, 10);
-                const validatedExamScore = validateScore(examScore, 60);
-
-                // Find existing CA (any non-approved status)
                 const existingCA = await ContinuousAssessment.findOne({
-                    studentId,
-                    classId,
-                    subjectId,
-                    termId,
-                    sessionId
+                    studentId: item.studentId,
+                    classId, subjectId, termId, sessionId
                 });
 
-                let finalTestScore;
-                if (existingCA && !overwriteTestScore) {
-                    // Add to existing test score, cap at 20
-                    finalTestScore = Math.min((existingCA.testScore || 0) + validatedTestScore, 20);
-                } else {
-                    finalTestScore = validatedTestScore;
+                // ──────────────────────────────────────
+                // TEST MODE: Set CA test score (/20)
+                // ──────────────────────────────────────
+                if (pushType === 'test') {
+                    const newTestScore = validateScore(item.testScore, 20);
+
+                    if (existingCA) {
+                        if (overwriteTestScore) {
+                            existingCA.testScore = newTestScore;
+                        } else if (item.testScoreOnly) {
+                            if (!existingCA.testScore || existingCA.testScore === 0) {
+                                existingCA.testScore = newTestScore;
+                            }
+                        } else {
+                            existingCA.testScore = newTestScore;
+                            if (item.noteTakingScore !== undefined) existingCA.noteTakingScore = validateScore(item.noteTakingScore, 10);
+                            if (item.assignmentScore !== undefined) existingCA.assignmentScore = validateScore(item.assignmentScore, 10);
+                            if (item.examScore !== undefined) existingCA.examScore = validateScore(item.examScore, 60);
+                        }
+                        existingCA.totalCA = (existingCA.testScore || 0) + (existingCA.noteTakingScore || 0) + (existingCA.assignmentScore || 0);
+                        existingCA.totalScore = existingCA.totalCA + (existingCA.examScore || 0);
+                        const { grade, remark } = await calculateGrade(existingCA.totalScore);
+                        existingCA.grade = grade;
+                        existingCA.remark = remark;
+                        existingCA.status = 'draft';
+                        await existingCA.save();
+                        updated++;
+                    } else {
+                        const vNote = validateScore(item.noteTakingScore, 10);
+                        const vAssign = validateScore(item.assignmentScore, 10);
+                        const vExam = validateScore(item.examScore, 60);
+                        const totalCA = newTestScore + vNote + vAssign;
+                        const totalScore = totalCA + vExam;
+                        const { grade, remark } = await calculateGrade(totalScore);
+
+                        await ContinuousAssessment.create({
+                            studentId: item.studentId,
+                            classId, subjectId, termId, sessionId, teacherId,
+                            testScore: newTestScore,
+                            noteTakingScore: vNote,
+                            assignmentScore: vAssign,
+                            totalCA, examScore: vExam, totalScore,
+                            grade, remark, status: 'draft',
+                            sourceTestId: testId
+                        });
+                        created++;
+                    }
                 }
 
-                // Keep other existing scores if not provided in this push
-                let finalNoteScore = validatedNoteScore;
-                let finalAssignmentScore = validatedAssignmentScore;
-                let finalExamScore = validatedExamScore;
+                // ──────────────────────────────────────
+                // EXAM MODE: Add converted score to exam
+                // ──────────────────────────────────────
+                else if (pushType === 'exam') {
+                    const increment = validateScore(item.examScoreIncrement, 20);
 
-                if (existingCA && !overwriteTestScore) {
-                    // Only update test score, preserve other scores
-                    finalNoteScore = existingCA.noteTakingScore || 0;
-                    finalAssignmentScore = existingCA.assignmentScore || 0;
-                    finalExamScore = existingCA.examScore || 0;
+                    if (existingCA) {
+                        // SUM increment onto existing exam score, cap at 60
+                        existingCA.examScore = Math.min((existingCA.examScore || 0) + increment, 60);
+                        existingCA.totalCA = (existingCA.testScore || 0) + (existingCA.noteTakingScore || 0) + (existingCA.assignmentScore || 0);
+                        existingCA.totalScore = existingCA.totalCA + existingCA.examScore;
+                        const { grade, remark } = await calculateGrade(existingCA.totalScore);
+                        existingCA.grade = grade;
+                        existingCA.remark = remark;
+                        existingCA.status = 'draft';
+                        await existingCA.save();
+                        updated++;
+                    } else {
+                        // No existing record — create with just the exam increment
+                        const totalScore = increment;
+                        const { grade, remark } = await calculateGrade(totalScore);
+
+                        await ContinuousAssessment.create({
+                            studentId: item.studentId,
+                            classId, subjectId, termId, sessionId, teacherId,
+                            testScore: 0,
+                            noteTakingScore: 0,
+                            assignmentScore: 0,
+                            totalCA: 0,
+                            examScore: Math.min(increment, 60),
+                            totalScore, grade, remark,
+                            status: 'draft',
+                            sourceTestId: testId
+                        });
+                        created++;
+                    }
                 }
 
-                const totalCA = finalTestScore + finalNoteScore + finalAssignmentScore;
-                const totalScore = totalCA + finalExamScore;
-                const { grade, remark } = await calculateGrade(totalScore);
+                // ──────────────────────────────────────
+                // FALLBACK: Treat as test mode
+                // ──────────────────────────────────────
+                else {
+                    const newTestScore = validateScore(item.testScore, 20);
 
-                if (existingCA) {
-                    existingCA.testScore = finalTestScore;
-                    existingCA.noteTakingScore = finalNoteScore;
-                    existingCA.assignmentScore = finalAssignmentScore;
-                    existingCA.totalCA = totalCA;
-                    existingCA.examScore = finalExamScore;
-                    existingCA.totalScore = totalScore;
-                    existingCA.grade = grade;
-                    existingCA.remark = remark;
-                    existingCA.teacherId = teacherId;
-                    existingCA.classId = classId;
-                    existingCA.status = 'draft';
+                    if (existingCA) {
+                        if (!existingCA.testScore || existingCA.testScore === 0) {
+                            existingCA.testScore = newTestScore;
+                        }
+                        existingCA.totalCA = (existingCA.testScore || 0) + (existingCA.noteTakingScore || 0) + (existingCA.assignmentScore || 0);
+                        existingCA.totalScore = existingCA.totalCA + (existingCA.examScore || 0);
+                        const { grade, remark } = await calculateGrade(existingCA.totalScore);
+                        existingCA.grade = grade;
+                        existingCA.remark = remark;
+                        existingCA.status = 'draft';
+                        await existingCA.save();
+                        updated++;
+                    } else {
+                        const totalScore = newTestScore;
+                        const { grade, remark } = await calculateGrade(totalScore);
 
-                    await existingCA.save();
-                    updated++;
-                } else {
-                    const newAssessment = new ContinuousAssessment({
-                        studentId,
-                        classId,
-                        subjectId,
-                        termId,
-                        sessionId,
-                        teacherId,
-                        testScore: finalTestScore,
-                        noteTakingScore: finalNoteScore,
-                        assignmentScore: finalAssignmentScore,
-                        totalCA,
-                        examScore: finalExamScore,
-                        totalScore,
-                        grade,
-                        remark,
-                        status: 'draft',
-                        sourceTestId: testId
-                    });
-                    await newAssessment.save();
-                    created++;
+                        await ContinuousAssessment.create({
+                            studentId: item.studentId,
+                            classId, subjectId, termId, sessionId, teacherId,
+                            testScore: newTestScore,
+                            noteTakingScore: 0, assignmentScore: 0,
+                            totalCA: 0, examScore: 0,
+                            totalScore, grade, remark,
+                            status: 'draft',
+                            sourceTestId: testId
+                        });
+                        created++;
+                    }
                 }
+
             } catch (err) {
                 errors.push({ studentId: item.studentId, message: err.message });
             }
         }
 
-        console.log(`[PUSH TEST RESULTS] Test: ${testId}, Teacher: ${teacherId}, Created: ${created}, Updated: ${updated}, Skipped: ${skipped}`);
+        const pushLabel = pushType === 'exam' ? 'Exam' : 'CA Test';
+
+        console.log(`[PUSH ${pushLabel.toUpperCase()}] Test: ${testId}, Teacher: ${teacherId}, Created: ${created}, Updated: ${updated}, Skipped: ${skipped}`);
 
         res.json({
             success: true,
-            message: 'Test results pushed as CA successfully',
+            message: `Test results pushed as ${pushLabel} successfully`,
             data: {
                 summary: { created, updated, skipped, errors: errors.length },
                 errors: errors.length > 0 ? errors : undefined
@@ -7080,7 +7117,225 @@ app.post('/teacher/ca/push-test-results/:testId', authenticateToken, async (req,
         console.error('[PUSH TEST RESULTS] Error:', error);
         res.status(500).json({
             success: false,
-            message: 'Failed to push test results as CA',
+            message: 'Failed to push test results',
+            error: error.message
+        });
+    }
+});
+
+// POST /api/teacher-ca/push-test-results (no testId in URL - what frontend calls)
+app.post('/api/teacher-ca/push-test-results', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { 
+            classId, subjectId, termId, sessionId, 
+            assessments, pushType, overwriteTestScore 
+        } = req.body;
+        const teacherId = req.user.id;
+
+        if (!classId || !subjectId || !termId || !sessionId || !assessments) {
+            return res.status(400).json({
+                success: false,
+                message: 'classId, subjectId, termId, sessionId, and assessments are required'
+            });
+        }
+
+        if (!assessments || !Array.isArray(assessments) || assessments.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'Assessments array is required and must not be empty'
+            });
+        }
+
+        // Verify teacher assignment
+        const assignment = await TeacherAssignment.findOne({
+            teacher_id: teacherId,
+            class_id: classId,
+            subject_id: subjectId,
+            isActive: true
+        });
+
+        if (!assignment) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. You are not assigned to this class and subject combination.'
+            });
+        }
+
+        // Get students for validation
+        const classStudents = await Student.find({ classId }).select('_id');
+        const classStudentIds = new Set(classStudents.map(s => s._id.toString()));
+
+        const validateScore = (score, max) => {
+            if (score === undefined || score === null) return 0;
+            return Math.min(Math.max(Number(score) || 0, 0), max);
+        };
+
+        let created = 0, updated = 0, skipped = 0;
+        const errors = [];
+
+        for (const item of assessments) {
+            try {
+                if (!item.studentId) {
+                    errors.push({ studentId: 'missing', message: 'Student ID is required' });
+                    continue;
+                }
+
+                if (!classStudentIds.has(item.studentId.toString())) {
+                    errors.push({ studentId: item.studentId, message: 'Student not in this class' });
+                    skipped++;
+                    continue;
+                }
+
+                // Skip approved records
+                const existingApproved = await ContinuousAssessment.findOne({
+                    studentId: item.studentId,
+                    classId, subjectId, termId, sessionId,
+                    status: 'approved'
+                });
+
+                if (existingApproved) {
+                    skipped++;
+                    continue;
+                }
+
+                const existingCA = await ContinuousAssessment.findOne({
+                    studentId: item.studentId,
+                    classId, subjectId, termId, sessionId
+                });
+
+                // ── TEST MODE ──
+                if (pushType === 'test') {
+                    const newTestScore = validateScore(item.testScore, 20);
+
+                    if (existingCA) {
+                        if (overwriteTestScore) {
+                            existingCA.testScore = newTestScore;
+                        } else if (item.testScoreOnly) {
+                            if (!existingCA.testScore || existingCA.testScore === 0) {
+                                existingCA.testScore = newTestScore;
+                            }
+                        } else {
+                            existingCA.testScore = newTestScore;
+                            if (item.noteTakingScore !== undefined) existingCA.noteTakingScore = validateScore(item.noteTakingScore, 10);
+                            if (item.assignmentScore !== undefined) existingCA.assignmentScore = validateScore(item.assignmentScore, 10);
+                            if (item.examScore !== undefined) existingCA.examScore = validateScore(item.examScore, 60);
+                        }
+                        existingCA.totalCA = (existingCA.testScore || 0) + (existingCA.noteTakingScore || 0) + (existingCA.assignmentScore || 0);
+                        existingCA.totalScore = existingCA.totalCA + (existingCA.examScore || 0);
+                        const { grade, remark } = await calculateGrade(existingCA.totalScore);
+                        existingCA.grade = grade;
+                        existingCA.remark = remark;
+                        existingCA.status = 'draft';
+                        await existingCA.save();
+                        updated++;
+                    } else {
+                        const vNote = validateScore(item.noteTakingScore, 10);
+                        const vAssign = validateScore(item.assignmentScore, 10);
+                        const vExam = validateScore(item.examScore, 60);
+                        const totalCA = newTestScore + vNote + vAssign;
+                        const totalScore = totalCA + vExam;
+                        const { grade, remark } = await calculateGrade(totalScore);
+
+                        await ContinuousAssessment.create({
+                            studentId: item.studentId,
+                            classId, subjectId, termId, sessionId, teacherId,
+                            testScore: newTestScore,
+                            noteTakingScore: vNote,
+                            assignmentScore: vAssign,
+                            totalCA, examScore: vExam, totalScore,
+                            grade, remark, status: 'draft'
+                        });
+                        created++;
+                    }
+                }
+
+                // ── EXAM MODE ──
+                else if (pushType === 'exam') {
+                    const increment = validateScore(item.examScoreIncrement, 20);
+
+                    if (existingCA) {
+                        existingCA.examScore = Math.min((existingCA.examScore || 0) + increment, 60);
+                        existingCA.totalCA = (existingCA.testScore || 0) + (existingCA.noteTakingScore || 0) + (existingCA.assignmentScore || 0);
+                        existingCA.totalScore = existingCA.totalCA + existingCA.examScore;
+                        const { grade, remark } = await calculateGrade(existingCA.totalScore);
+                        existingCA.grade = grade;
+                        existingCA.remark = remark;
+                        existingCA.status = 'draft';
+                        await existingCA.save();
+                        updated++;
+                    } else {
+                        const totalScore = Math.min(increment, 60);
+                        const { grade, remark } = await calculateGrade(totalScore);
+
+                        await ContinuousAssessment.create({
+                            studentId: item.studentId,
+                            classId, subjectId, termId, sessionId, teacherId,
+                            testScore: 0, noteTakingScore: 0, assignmentScore: 0,
+                            totalCA: 0, examScore: Math.min(increment, 60),
+                            totalScore, grade, remark, status: 'draft'
+                        });
+                        created++;
+                    }
+                }
+
+                // ── FALLBACK ──
+                else {
+                    const newTestScore = validateScore(item.testScore, 20);
+
+                    if (existingCA) {
+                        if (!existingCA.testScore || existingCA.testScore === 0) {
+                            existingCA.testScore = newTestScore;
+                        }
+                        existingCA.totalCA = (existingCA.testScore || 0) + (existingCA.noteTakingScore || 0) + (existingCA.assignmentScore || 0);
+                        existingCA.totalScore = existingCA.totalCA + (existingCA.examScore || 0);
+                        const { grade, remark } = await calculateGrade(existingCA.totalScore);
+                        existingCA.grade = grade;
+                        existingCA.remark = remark;
+                        existingCA.status = 'draft';
+                        await existingCA.save();
+                        updated++;
+                    } else {
+                        const { grade, remark } = await calculateGrade(newTestScore);
+
+                        await ContinuousAssessment.create({
+                            studentId: item.studentId,
+                            classId, subjectId, termId, sessionId, teacherId,
+                            testScore: newTestScore,
+                            noteTakingScore: 0, assignmentScore: 0,
+                            totalCA: 0, examScore: 0,
+                            totalScore: newTestScore, grade, remark, status: 'draft'
+                        });
+                        created++;
+                    }
+                }
+
+            } catch (err) {
+                errors.push({ studentId: item.studentId, message: err.message });
+            }
+        }
+
+        const pushLabel = pushType === 'exam' ? 'Exam' : 'CA Test';
+
+        console.log(`[PUSH ${pushLabel.toUpperCase()}] Teacher: ${teacherId}, Created: ${created}, Updated: ${updated}, Skipped: ${skipped}`);
+
+        res.json({
+            success: true,
+            message: `Test results pushed as ${pushLabel} successfully`,
+            data: {
+                summary: { created, updated, skipped, errors: errors.length },
+                errors: errors.length > 0 ? errors : undefined
+            }
+        });
+
+    } catch (error) {
+        console.error('[PUSH TEST RESULTS] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Failed to push test results',
             error: error.message
         });
     }
