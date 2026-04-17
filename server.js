@@ -8332,6 +8332,18 @@ app.get('/teacher/ca/subjects-count', authenticateToken, async (req, res) => {
     }
 });
 
+// Add this after your authenticateToken middleware
+const validateObjectId = (req, res, next) => {
+    const id = req.params.id;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json({ 
+            success: false, 
+            message: 'Invalid ID format.' 
+        });
+    }
+    next();
+};
+
 // DELETE - Delete draft CA (teacher's own only)
 app.delete('/teacher/ca/:id', authenticateToken, async (req, res) => {
     try {
@@ -8403,14 +8415,18 @@ app.put('/continuous-assessments/:id/submit', authenticateToken, async (req, res
 
 // Approve CA
 // Approve CA - FIXED
-app.put('/continuous-assessments/:id/approve', authenticateToken, async (req, res) => {
+// Approve CA - FIXED
+app.put('/continuous-assessments/:id/approve', authenticateToken, validateObjectId, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
             return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
         }
 
+        console.log(`[APPROVE CA] Attempting to approve ID: ${req.params.id}`);
+
         const assessment = await ContinuousAssessment.findById(req.params.id);
         if (!assessment) {
+            console.log(`[APPROVE CA] Assessment not found for ID: ${req.params.id}`);
             return res.status(404).json({ success: false, message: 'Assessment not found' });
         }
 
@@ -8443,19 +8459,32 @@ app.put('/continuous-assessments/:id/approve', authenticateToken, async (req, re
         });
     } catch (error) {
         console.error('[APPROVE CA] Error:', error);
+        
+        // Handle CastError specifically
+        if (error.name === 'CastError') {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Invalid assessment ID format.' 
+            });
+        }
+        
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
 
 // Unapprove CA - FIXED (using $unset instead of undefined)
-app.put('/continuous-assessments/:id/unapprove', authenticateToken, async (req, res) => {
+// Unapprove CA - FIXED
+app.put('/continuous-assessments/:id/unapprove', authenticateToken, validateObjectId, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
             return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
         }
 
+        console.log(`[UNAPPROVE CA] Attempting to unapprove ID: ${req.params.id}`);
+
         const assessment = await ContinuousAssessment.findById(req.params.id);
         if (!assessment) {
+            console.log(`[UNAPPROVE CA] Assessment not found for ID: ${req.params.id}`);
             return res.status(404).json({ success: false, message: 'Assessment not found' });
         }
 
@@ -8465,12 +8494,12 @@ app.put('/continuous-assessments/:id/unapprove', authenticateToken, async (req, 
 
         console.log(`[UNAPPROVE CA] Before update - ID: ${assessment._id}, Status: ${assessment.status}`);
 
-        // FIXED: Use updateOne with $unset instead of setting to undefined
+        // FIXED: Use updateOne with correct $unset syntax (use 1, not "")
         const updateResult = await ContinuousAssessment.updateOne(
             { _id: req.params.id },
             { 
                 $set: { status: 'submitted' },
-                $unset: { approvedBy: "", approvedAt: "" }
+                $unset: { approvedBy: 1, approvedAt: 1 }  // FIX: Changed "" to 1
             }
         );
 
@@ -8484,7 +8513,7 @@ app.put('/continuous-assessments/:id/unapprove', authenticateToken, async (req, 
 
         // Verify the update worked
         const verification = await ContinuousAssessment.findById(req.params.id);
-        console.log(`[UNAPPROVE CA] After update - ID: ${verification._id}, Status: ${verification.status}, approvedBy: ${verification.approvedBy}`);
+        console.log(`[UNAPPROVE CA] After update - ID: ${verification._id}, Status: ${verification.status}`);
 
         if (verification.status !== 'submitted') {
             console.error(`[UNAPPROVE CA] ERROR - Status not updated! Expected: submitted, Got: ${verification.status}`);
@@ -8494,7 +8523,7 @@ app.put('/continuous-assessments/:id/unapprove', authenticateToken, async (req, 
             });
         }
 
-        await verification.populate(['studentId', 'subjectId', 'approvedBy']);
+        await verification.populate(['studentId', 'subjectId']);
 
         res.json({ 
             success: true, 
@@ -8503,6 +8532,15 @@ app.put('/continuous-assessments/:id/unapprove', authenticateToken, async (req, 
         });
     } catch (error) {
         console.error('[UNAPPROVE CA] Error:', error);
+        
+        // Handle CastError specifically
+        if (error.name === 'CastError') {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Invalid assessment ID format.' 
+            });
+        }
+        
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
@@ -9443,47 +9481,75 @@ app.put('/teacher-comments/submit/:classId/:subjectId', authenticateToken, async
 // PUT - Approve teacher comment (admin only)
 // PUT - Approve teacher comment (admin only)
 // PUT - Approve teacher comment (admin only)
-app.put('/teacher-comments/:id/approve', authenticateToken, async (req, res) => {
+// PUT - Approve teacher comment (admin only) - FIXED
+app.put('/teacher-comments/:id/approve', authenticateToken, validateObjectId, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
             return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
         }
 
+        console.log(`[APPROVE TEACHER COMMENT] Attempting to approve ID: ${req.params.id}`);
+
         const comment = await TeacherComment.findById(req.params.id);
         if (!comment) {
+            console.log(`[APPROVE TEACHER COMMENT] Comment not found for ID: ${req.params.id}`);
             return res.status(404).json({ success: false, message: 'Comment not found' });
         }
 
-        // ✅ Update fields on the Mongoose document
+        // Update fields on the Mongoose document
         comment.status = 'approved';
         comment.approvedBy = req.user.id;
         comment.approvedAt = new Date();
         
-        // ✅ .save() is smart - it won't crash if values are identical
         await comment.save();
 
-        await comment.populate(['studentId', 'subjectId', 'teacherId', 'approvedBy']);
+        // Verify save worked
+        const verification = await TeacherComment.findById(req.params.id);
+        if (verification.status !== 'approved') {
+            console.error(`[APPROVE TEACHER COMMENT] ERROR - Status not updated!`);
+            return res.status(500).json({ 
+                success: false, 
+                message: 'Failed to approve comment. Please try again.' 
+            });
+        }
+
+        await verification.populate(['studentId', 'subjectId', 'teacherId', 'approvedBy']);
+
+        console.log(`[APPROVE TEACHER COMMENT] Successfully approved comment for student: ${verification.studentId?.firstName} ${verification.studentId?.lastName}`);
 
         res.json({ 
             success: true, 
             message: 'Comment approved',
-            data: comment 
+            data: verification 
         });
     } catch (error) {
-        console.error('[TEACHER COMMENTS] Error approving comment:', error);
+        console.error('[APPROVE TEACHER COMMENT] Error:', error);
+        
+        // Handle CastError specifically
+        if (error.name === 'CastError') {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Invalid comment ID format.' 
+            });
+        }
+        
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
 
 // PUT - Unapprove teacher comment (admin only)
-app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) => {
+// PUT - Unapprove teacher comment (admin only) - FIXED
+app.put('/teacher-comments/:id/unapprove', authenticateToken, validateObjectId, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
             return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
         }
 
+        console.log(`[UNAPPROVE TEACHER COMMENT] Attempting to unapprove ID: ${req.params.id}`);
+
         const comment = await TeacherComment.findById(req.params.id);
         if (!comment) {
+            console.log(`[UNAPPROVE TEACHER COMMENT] Comment not found for ID: ${req.params.id}`);
             return res.status(404).json({ success: false, message: 'Comment not found' });
         }
 
@@ -9491,18 +9557,30 @@ app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) =
             return res.status(400).json({ success: false, message: 'Only approved comments can be unapproved.' });
         }
 
-        // ✅ Update status
-        comment.status = 'submitted';
-        
-        // ✅ MAGIC TRICK: Setting to 'undefined' tells Mongoose to $unset the field
-        comment.approvedBy = undefined;
-        comment.approvedAt = undefined;
+        console.log(`[UNAPPROVE TEACHER COMMENT] Before update - Status: ${comment.status}`);
 
-        await comment.save();
+        // FIXED: Use updateOne with correct $unset syntax
+        const updateResult = await TeacherComment.updateOne(
+            { _id: req.params.id },
+            { 
+                $set: { status: 'submitted' },
+                $unset: { approvedBy: 1, approvedAt: 1 }  // FIX: Changed from undefined to proper $unset
+            }
+        );
 
-        // Re-fetch to ensure population is clean after unsetting
-        const updatedComment = await TeacherComment.findById(comment._id)
+        if (updateResult.modifiedCount === 0) {
+            console.error('[UNAPPROVE TEACHER COMMENT] ERROR - No documents modified!');
+            return res.status(500).json({ 
+                success: false, 
+                message: 'Failed to unapprove comment. Please try again.' 
+            });
+        }
+
+        // Re-fetch to ensure clean data after unsetting
+        const updatedComment = await TeacherComment.findById(req.params.id)
             .populate(['studentId', 'subjectId', 'teacherId']);
+
+        console.log(`[UNAPPROVE TEACHER COMMENT] After update - Status: ${updatedComment.status}`);
 
         res.json({ 
             success: true, 
@@ -9510,63 +9588,148 @@ app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) =
             data: updatedComment 
         });
     } catch (error) {
-        console.error('[TEACHER COMMENTS] Error unapproving comment:', error);
+        console.error('[UNAPPROVE TEACHER COMMENT] Error:', error);
+        
+        // Handle CastError specifically
+        if (error.name === 'CastError') {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Invalid comment ID format.' 
+            });
+        }
+        
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
-// GET - Teacher's own comments with summary (for teacher dashboard)
-app.get('/teacher/comments/my', authenticateToken, async (req, res) => {
+
+// POST - Bulk re-approve assessments (admin only)
+app.post('/continuous-assessments/bulk/reapprove', authenticateToken, async (req, res) => {
     try {
-        if (req.user.role !== 'teacher') {
-            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
         }
 
-        const { classId, subjectId, termId, sessionId, status } = req.query;
+        const { ids } = req.body;
 
-        const query = { teacherId: req.user.id, isActive: true };
+        if (!ids || !Array.isArray(ids) || ids.length === 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'IDs array is required.' 
+            });
+        }
 
-        if (classId) query.classId = classId;
-        if (subjectId) query.subjectId = subjectId;
-        if (termId) query.termId = termId;
-        if (sessionId) query.sessionId = sessionId;
-        if (status) query.status = status;
+        // Validate all IDs first
+        const validIds = ids.filter(id => mongoose.Types.ObjectId.isValid(id));
+        
+        if (validIds.length === 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'No valid IDs provided.' 
+            });
+        }
 
-        const comments = await TeacherComment.find(query)
-            .populate('studentId', 'firstName lastName admissionNumber')
-            .populate('classId', 'name level section')
-            .populate('subjectId', 'name code')
-            .populate('termId', 'name')
-            .populate('sessionId', 'name')
-            .sort({ updatedAt: -1 });
+        console.log(`[BULK RE-APPROVE] Attempting to re-approve ${validIds.length} assessments`);
 
-        // Summary by class and subject
-        const summary = {};
-        comments.forEach(c => {
-            const key = `${c.classId._id}-${c.subjectId._id}`;
-            if (!summary[key]) {
-                summary[key] = {
-                    classId: c.classId._id,
-                    className: `${c.classId.name} ${c.classId.section || ''}`.trim(),
-                    subjectId: c.subjectId._id,
-                    subjectName: c.subjectId.name,
-                    total: 0,
-                    draft: 0,
-                    submitted: 0,
-                    approved: 0
-                };
-            }
-            summary[key].total++;
-            summary[key][c.status]++;
+        // Find all valid, non-approved assessments
+        const assessments = await ContinuousAssessment.find({
+            _id: { $in: validIds },
+            status: { $ne: 'approved' }  // Only approve non-approved ones
         });
 
-        res.json({
-            success: true,
-            data: comments,
-            summary: Object.values(summary),
-            totalComments: comments.length
+        if (assessments.length === 0) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'No valid assessments found to re-approve.' 
+            });
+        }
+
+        // Update all at once
+        const result = await ContinuousAssessment.updateMany(
+            { 
+                _id: { $in: assessments.map(a => a._id) },
+                status: { $ne: 'approved' }
+            },
+            { 
+                $set: { 
+                    status: 'approved',
+                    approvedBy: req.user.id,
+                    approvedAt: new Date()
+                }
+            }
+        );
+
+        console.log(`[BULK RE-APPROVE] Successfully re-approved ${result.modifiedCount} assessments`);
+
+        res.json({ 
+            success: true, 
+            message: `Successfully re-approved ${result.modifiedCount} assessments`,
+            data: {
+                requested: ids.length,
+                validIds: validIds.length,
+                approved: result.modifiedCount
+            }
         });
     } catch (error) {
-        console.error('[TEACHER COMMENTS MY] Error:', error);
+        console.error('[BULK RE-APPROVE] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST - Bulk re-approve teacher comments (admin only)
+app.post('/teacher-comments/bulk/reapprove', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { ids } = req.body;
+
+        if (!ids || !Array.isArray(ids) || ids.length === 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'IDs array is required.' 
+            });
+        }
+
+        // Validate all IDs first
+        const validIds = ids.filter(id => mongoose.Types.ObjectId.isValid(id));
+        
+        if (validIds.length === 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'No valid IDs provided.' 
+            });
+        }
+
+        console.log(`[BULK RE-APPROVE COMMENTS] Attempting to re-approve ${validIds.length} comments`);
+
+        const result = await TeacherComment.updateMany(
+            { 
+                _id: { $in: validIds },
+                status: { $ne: 'approved' }
+            },
+            { 
+                $set: { 
+                    status: 'approved',
+                    approvedBy: req.user.id,
+                    approvedAt: new Date()
+                }
+            }
+        );
+
+        console.log(`[BULK RE-APPROVE COMMENTS] Successfully re-approved ${result.modifiedCount} comments`);
+
+        res.json({ 
+            success: true, 
+            message: `Successfully re-approved ${result.modifiedCount} comments`,
+            data: {
+                requested: ids.length,
+                validIds: validIds.length,
+                approved: result.modifiedCount
+            }
+        });
+    } catch (error) {
+        console.error('[BULK RE-APPROVE COMMENTS] Error:', error);
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
