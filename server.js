@@ -9441,6 +9441,7 @@ app.put('/teacher-comments/submit/:classId/:subjectId', authenticateToken, async
 });
 
 // PUT - Approve teacher comment (admin only)
+// PUT - Approve teacher comment (admin only)
 app.put('/teacher-comments/:id/approve', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
@@ -9453,17 +9454,32 @@ app.put('/teacher-comments/:id/approve', authenticateToken, async (req, res) => 
             return res.status(404).json({ success: false, message: 'Comment not found' });
         }
 
-        comment.status = 'approved';
-        comment.approvedBy = req.user.id;
-        comment.approvedAt = new Date();
-        await comment.save();
+        // ✅ Use updateOne for consistency with unapprove
+        const updateResult = await TeacherComment.updateOne(
+            { _id: req.params.id },
+            { 
+                $set: { 
+                    status: 'approved',
+                    approvedBy: req.user.id,
+                    approvedAt: new Date()
+                }
+            }
+        );
 
-        await comment.populate(['studentId', 'subjectId', 'teacherId', 'approvedBy']);
+        if (updateResult.modifiedCount === 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Failed to approve comment.' 
+            });
+        }
+
+        const updatedComment = await TeacherComment.findById(req.params.id)
+            .populate(['studentId', 'subjectId', 'teacherId', 'approvedBy']);
 
         res.json({ 
             success: true, 
             message: 'Comment approved',
-            data: comment 
+            data: updatedComment 
         });
     } catch (error) {
         console.error('[TEACHER COMMENTS] Error approving comment:', error);
@@ -9472,7 +9488,6 @@ app.put('/teacher-comments/:id/approve', authenticateToken, async (req, res) => 
 });
 
 // PUT - Unapprove teacher comment (admin only)
-// PUT - Unapprove teacher comment - FIXED
 app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
@@ -9489,12 +9504,15 @@ app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) =
             return res.status(400).json({ success: false, message: 'Only approved comments can be unapproved.' });
         }
 
-        // FIXED: Use updateOne with $unset
+        // ✅ Use $set to null instead of $unset - keeps document structure consistent
         const updateResult = await TeacherComment.updateOne(
             { _id: req.params.id },
             { 
-                $set: { status: 'submitted' },
-                $unset: { approvedBy: "", approvedAt: "" }
+                $set: { 
+                    status: 'submitted',
+                    approvedBy: null,
+                    approvedAt: null
+                }
             }
         );
 
