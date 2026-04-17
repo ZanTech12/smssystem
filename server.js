@@ -9514,7 +9514,6 @@ app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) =
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
-
 // GET - Teacher's own comments with summary (for teacher dashboard)
 app.get('/teacher/comments/my', authenticateToken, async (req, res) => {
     try {
@@ -10035,6 +10034,7 @@ app.post('/student/check-results', async (req, res) => {
 });
 
 // Get class report cards (admin/teacher view)
+// Get class report cards (admin/teacher view) - FIXED NULL CRASH
 app.get('/report-cards/class/:classId', authenticateToken, async (req, res) => {
     try {
         const { classId } = req.params;
@@ -10042,6 +10042,11 @@ app.get('/report-cards/class/:classId', authenticateToken, async (req, res) => {
 
         if (!['admin', 'teacher'].includes(req.user.role)) {
             return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        // ✅ FIX 1: Validate classId format to prevent CastError
+        if (!mongoose.Types.ObjectId.isValid(classId)) {
+            return res.status(400).json({ success: false, message: 'Invalid Class ID format.' });
         }
 
         const classData = await Class.findById(classId).populate('subjects', 'name code');
@@ -10061,18 +10066,30 @@ app.get('/report-cards/class/:classId', authenticateToken, async (req, res) => {
             return res.status(404).json({ success: false, message: 'No term found' });
         }
 
-        const session = sessionId ? await Session.findById(sessionId) : term.session;
+        // ✅ FIX 2: Safely get session and prevent null._id crash
+        let session = term.session; // Default to term's session
+        if (sessionId) {
+            const foundSession = await Session.findById(sessionId);
+            if (foundSession) {
+                session = foundSession; // Only override if valid session was found
+            }
+        }
+
+        // ✅ FIX 3: Ensure we actually have a session before querying
+        if (!session) {
+            return res.status(404).json({ success: false, message: 'No valid session found. Please ensure a session is assigned to the term.' });
+        }
 
         // Get all students in class
         const students = await Student.find({ classId })
             .select('firstName lastName admissionNumber gender')
             .sort({ lastName: 1, firstName: 1 });
 
-        // Get all approved assessments for this class in this term
+        // Get all approved assessments for this class in this term (now safe!)
         const assessments = await ContinuousAssessment.find({
             classId,
             termId: term._id,
-            sessionId: session._id,
+            sessionId: session._id, 
             status: 'approved'
         })
             .populate('studentId', 'firstName lastName admissionNumber')
@@ -10138,7 +10155,6 @@ app.get('/report-cards/class/:classId', authenticateToken, async (req, res) => {
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
-
 // ===================================================================
 // *** INITIALIZE GRADING DATA ***
 // ===================================================================
