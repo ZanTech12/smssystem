@@ -8289,6 +8289,49 @@ app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
     }
 });
 
+// ============================================
+// GET TEACHER CA SUBJECTS COUNT
+// Endpoint: GET /teacher/ca/subjects-count
+// ============================================
+app.get('/teacher/ca/subjects-count', authenticateToken, async (req, res) => {
+    try {
+        // 1. Ensure the user is a teacher
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Teacher role required.' 
+            });
+        }
+
+        const teacherId = req.user.id; // Assuming req.user.id is set by your authenticateToken middleware
+
+        // 2. Count distinct subjects where this teacher has entered CA scores
+        // This assumes your ContinuousAssessment model/table has a 'subject_id' column
+        const subjectsCount = await ContinuousAssessment.countDocuments({
+            distinct: true,
+            col: 'subject_id', // Count unique subject IDs
+            where: { 
+                teacher_id: teacherId 
+            }
+        });
+
+        // 3. Return the exact format expected by the frontend
+        res.status(200).json({
+            success: true,
+            data: {
+                subjectsCount: subjectsCount
+            }
+        });
+
+    } catch (error) {
+        console.error('Error fetching CA subjects count:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error while fetching subjects count.' 
+        });
+    }
+});
+
 // DELETE - Delete draft CA (teacher's own only)
 app.delete('/teacher/ca/:id', authenticateToken, async (req, res) => {
     try {
@@ -8359,6 +8402,7 @@ app.put('/continuous-assessments/:id/submit', authenticateToken, async (req, res
 });
 
 // Approve CA
+// Approve CA - FIXED
 app.put('/continuous-assessments/:id/approve', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
@@ -8370,24 +8414,40 @@ app.put('/continuous-assessments/:id/approve', authenticateToken, async (req, re
             return res.status(404).json({ success: false, message: 'Assessment not found' });
         }
 
+        console.log(`[APPROVE CA] Before update - ID: ${assessment._id}, Status: ${assessment.status}`);
+
         assessment.status = 'approved';
         assessment.approvedBy = req.user.id;
         assessment.approvedAt = new Date();
+        
         await assessment.save();
+        
+        // Verify the save actually worked
+        const verification = await ContinuousAssessment.findById(req.params.id);
+        console.log(`[APPROVE CA] After update - ID: ${verification._id}, Status: ${verification.status}`);
 
-        await assessment.populate(['studentId', 'subjectId', 'approvedBy']);
+        if (verification.status !== 'approved') {
+            console.error(`[APPROVE CA] ERROR - Status not updated! Expected: approved, Got: ${verification.status}`);
+            return res.status(500).json({ 
+                success: false, 
+                message: 'Failed to update assessment status. Please try again.' 
+            });
+        }
+
+        await verification.populate(['studentId', 'subjectId', 'approvedBy']);
 
         res.json({ 
             success: true, 
             message: 'Assessment approved',
-            data: assessment 
+            data: verification 
         });
     } catch (error) {
+        console.error('[APPROVE CA] Error:', error);
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
 
-// Unapprove CA
+// Unapprove CA - FIXED (using $unset instead of undefined)
 app.put('/continuous-assessments/:id/unapprove', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
@@ -8403,19 +8463,46 @@ app.put('/continuous-assessments/:id/unapprove', authenticateToken, async (req, 
             return res.status(400).json({ success: false, message: 'Only approved assessments can be unapproved.' });
         }
 
-        assessment.status = 'submitted';
-        assessment.approvedBy = undefined;
-        assessment.approvedAt = undefined;
-        await assessment.save();
+        console.log(`[UNAPPROVE CA] Before update - ID: ${assessment._id}, Status: ${assessment.status}`);
 
-        await assessment.populate(['studentId', 'subjectId', 'approvedBy']);
+        // FIXED: Use updateOne with $unset instead of setting to undefined
+        const updateResult = await ContinuousAssessment.updateOne(
+            { _id: req.params.id },
+            { 
+                $set: { status: 'submitted' },
+                $unset: { approvedBy: "", approvedAt: "" }
+            }
+        );
+
+        if (updateResult.modifiedCount === 0) {
+            console.error('[UNAPPROVE CA] ERROR - No documents modified!');
+            return res.status(500).json({ 
+                success: false, 
+                message: 'Failed to update assessment. Please try again.' 
+            });
+        }
+
+        // Verify the update worked
+        const verification = await ContinuousAssessment.findById(req.params.id);
+        console.log(`[UNAPPROVE CA] After update - ID: ${verification._id}, Status: ${verification.status}, approvedBy: ${verification.approvedBy}`);
+
+        if (verification.status !== 'submitted') {
+            console.error(`[UNAPPROVE CA] ERROR - Status not updated! Expected: submitted, Got: ${verification.status}`);
+            return res.status(500).json({ 
+                success: false, 
+                message: 'Failed to update assessment status.' 
+            });
+        }
+
+        await verification.populate(['studentId', 'subjectId', 'approvedBy']);
 
         res.json({ 
             success: true, 
             message: 'Assessment unapproved successfully',
-            data: assessment 
+            data: verification 
         });
     } catch (error) {
+        console.error('[UNAPPROVE CA] Error:', error);
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
@@ -9385,6 +9472,7 @@ app.put('/teacher-comments/:id/approve', authenticateToken, async (req, res) => 
 });
 
 // PUT - Unapprove teacher comment (admin only)
+// PUT - Unapprove teacher comment - FIXED
 app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
@@ -9401,17 +9489,29 @@ app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) =
             return res.status(400).json({ success: false, message: 'Only approved comments can be unapproved.' });
         }
 
-        comment.status = 'submitted';
-        comment.approvedBy = undefined;
-        comment.approvedAt = undefined;
-        await comment.save();
+        // FIXED: Use updateOne with $unset
+        const updateResult = await TeacherComment.updateOne(
+            { _id: req.params.id },
+            { 
+                $set: { status: 'submitted' },
+                $unset: { approvedBy: "", approvedAt: "" }
+            }
+        );
 
-        await comment.populate(['studentId', 'subjectId', 'teacherId']);
+        if (updateResult.modifiedCount === 0) {
+            return res.status(500).json({ 
+                success: false, 
+                message: 'Failed to update comment.' 
+            });
+        }
+
+        const updatedComment = await TeacherComment.findById(req.params.id)
+            .populate(['studentId', 'subjectId', 'teacherId']);
 
         res.json({ 
             success: true, 
             message: 'Comment unapproved successfully',
-            data: comment 
+            data: updatedComment 
         });
     } catch (error) {
         console.error('[TEACHER COMMENTS] Error unapproving comment:', error);
