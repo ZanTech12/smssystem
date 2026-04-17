@@ -9442,6 +9442,7 @@ app.put('/teacher-comments/submit/:classId/:subjectId', authenticateToken, async
 
 // PUT - Approve teacher comment (admin only)
 // PUT - Approve teacher comment (admin only)
+// PUT - Approve teacher comment (admin only)
 app.put('/teacher-comments/:id/approve', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
@@ -9449,37 +9450,24 @@ app.put('/teacher-comments/:id/approve', authenticateToken, async (req, res) => 
         }
 
         const comment = await TeacherComment.findById(req.params.id);
-
         if (!comment) {
             return res.status(404).json({ success: false, message: 'Comment not found' });
         }
 
-        // ✅ Use updateOne for consistency with unapprove
-        const updateResult = await TeacherComment.updateOne(
-            { _id: req.params.id },
-            { 
-                $set: { 
-                    status: 'approved',
-                    approvedBy: req.user.id,
-                    approvedAt: new Date()
-                }
-            }
-        );
+        // ✅ Update fields on the Mongoose document
+        comment.status = 'approved';
+        comment.approvedBy = req.user.id;
+        comment.approvedAt = new Date();
+        
+        // ✅ .save() is smart - it won't crash if values are identical
+        await comment.save();
 
-        if (updateResult.modifiedCount === 0) {
-            return res.status(400).json({ 
-                success: false, 
-                message: 'Failed to approve comment.' 
-            });
-        }
-
-        const updatedComment = await TeacherComment.findById(req.params.id)
-            .populate(['studentId', 'subjectId', 'teacherId', 'approvedBy']);
+        await comment.populate(['studentId', 'subjectId', 'teacherId', 'approvedBy']);
 
         res.json({ 
             success: true, 
             message: 'Comment approved',
-            data: updatedComment 
+            data: comment 
         });
     } catch (error) {
         console.error('[TEACHER COMMENTS] Error approving comment:', error);
@@ -9495,7 +9483,6 @@ app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) =
         }
 
         const comment = await TeacherComment.findById(req.params.id);
-
         if (!comment) {
             return res.status(404).json({ success: false, message: 'Comment not found' });
         }
@@ -9504,26 +9491,17 @@ app.put('/teacher-comments/:id/unapprove', authenticateToken, async (req, res) =
             return res.status(400).json({ success: false, message: 'Only approved comments can be unapproved.' });
         }
 
-        // ✅ Use $set to null instead of $unset - keeps document structure consistent
-        const updateResult = await TeacherComment.updateOne(
-            { _id: req.params.id },
-            { 
-                $set: { 
-                    status: 'submitted',
-                    approvedBy: null,
-                    approvedAt: null
-                }
-            }
-        );
+        // ✅ Update status
+        comment.status = 'submitted';
+        
+        // ✅ MAGIC TRICK: Setting to 'undefined' tells Mongoose to $unset the field
+        comment.approvedBy = undefined;
+        comment.approvedAt = undefined;
 
-        if (updateResult.modifiedCount === 0) {
-            return res.status(500).json({ 
-                success: false, 
-                message: 'Failed to update comment.' 
-            });
-        }
+        await comment.save();
 
-        const updatedComment = await TeacherComment.findById(req.params.id)
+        // Re-fetch to ensure population is clean after unsetting
+        const updatedComment = await TeacherComment.findById(comment._id)
             .populate(['studentId', 'subjectId', 'teacherId']);
 
         res.json({ 
