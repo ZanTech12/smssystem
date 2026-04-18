@@ -452,21 +452,45 @@ continuousAssessmentSchema.index({
 }, { unique: true });
 
 const principalCommentSchema = new mongoose.Schema({
-    studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Student', required: true },
-    termId: { type: mongoose.Schema.Types.ObjectId, ref: 'Term', required: true },
-    sessionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Session', required: true },
-    comment: { type: String, required: true },
-    classTeacherComment: { type: String, default: '' },
-    suggestedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Teacher' },
-    approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
-    isActive: { type: Boolean, default: true }
-}, { timestamps: true });
+    studentId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Student',
+        required: true
+    },
+    termId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Term',
+        required: true
+    },
+    sessionId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Session',
+        required: true
+    },
+    classId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Class'
+    },
+    comment: {
+        type: String,
+        required: true
+    },
+    percentage: {
+        type: Number,
+        default: 0
+    },
+    classTeacherComment: {
+        type: String
+    }
+}, {
+    timestamps: true
+});
 
-principalCommentSchema.index({ 
-    studentId: 1, 
-    termId: 1, 
-    sessionId: 1 
-}, { unique: true });
+// Index for unique student per term/session
+principalCommentSchema.index(
+    { studentId: 1, termId: 1, sessionId: 1 }, 
+    { unique: true }
+);
 
 
 // ===================================================================
@@ -520,6 +544,85 @@ teacherCommentSchema.index({ classId: 1, subjectId: 1, termId: 1, sessionId: 1 }
 // *** END OF TEACHER COMMENT SCHEMA ***
 // ===================================================================
 
+// ===================================================================
+// *** SCHOOL OPEN DAYS SCHEMA ***
+// ===================================================================
+const schoolOpenDaysSchema = new mongoose.Schema({
+    term_id: { 
+        type: mongoose.Schema.Types.ObjectId, 
+        ref: 'Term', 
+        required: true 
+    },
+    session_id: { 
+        type: mongoose.Schema.Types.ObjectId, 
+        ref: 'Session', 
+        required: true 
+    },
+    times_open: { 
+        type: Number, 
+        required: true, 
+        default: 0,
+        min: [0, 'Times open cannot be negative']
+    }
+}, { 
+    timestamps: true 
+});
+
+// Prevent duplicate records for same term/session
+schoolOpenDaysSchema.index({ term_id: 1, session_id: 1 }, { unique: true });
+// ===================================================================
+// *** END OF SCHOOL OPEN DAYS SCHEMA ***
+// ===================================================================
+
+// ===================================================================
+// *** ATTENDANCE SCHEMA ***
+// ===================================================================
+const attendanceSchema = new mongoose.Schema({
+    student_id: { 
+        type: mongoose.Schema.Types.ObjectId, 
+        ref: 'Student', 
+        required: true 
+    },
+    class_id: { 
+        type: mongoose.Schema.Types.ObjectId, 
+        ref: 'Class', 
+        required: true 
+    },
+    term: { 
+        type: String, 
+        required: true,
+        trim: true,
+        index: true
+    },
+    session: { 
+        type: String, 
+        required: true,
+        trim: true,
+        index: true
+    },
+    times_present: { 
+        type: Number, 
+        default: 0,
+        min: 0
+    },
+    teacher_id: { 
+        type: mongoose.Schema.Types.ObjectId, 
+        ref: 'Teacher' 
+    }
+}, { 
+    timestamps: true 
+});
+
+// Prevent duplicate attendance records for the same student/class/term/session
+attendanceSchema.index({ 
+    student_id: 1, 
+    class_id: 1, 
+    term: 1, 
+    session: 1 
+}, { unique: true });
+// ===================================================================
+// *** END OF ATTENDANCE SCHEMA ***
+// ===================================================================
 
 // ===================================================================
 // *** END OF GRADING SYSTEM SCHEMAS ***
@@ -543,6 +646,8 @@ const ContinuousAssessment = mongoose.model('ContinuousAssessment', continuousAs
 const PrincipalComment = mongoose.model('PrincipalComment', principalCommentSchema);
 const TeacherComment = mongoose.model('TeacherComment', teacherCommentSchema);
 const ClassTeacherComment = mongoose.model('ClassTeacherComment', classTeacherCommentSchema);
+const SchoolOpenDays = mongoose.model('SchoolOpenDays', schoolOpenDaysSchema);
+const Attendance = mongoose.models.Attendance || mongoose.model('Attendance', attendanceSchema);
 
 // ===================================================================
 // *** ADMISSION NUMBER GENERATOR ***
@@ -5296,6 +5401,354 @@ app.post('/admin/extend-all-tests', authenticateToken, async (req, res) => {
     }
 });
 
+// ============================================
+// PRINCIPAL COMMENTS - GENERATE ENDPOINT
+// Add this to your main server file (app.js/index.js)
+// ============================================
+
+// ===================================================================
+// *** PRINCIPAL COMMENTS ROUTES ***
+// ===================================================================
+
+// Helper: Get fixed comment for a percentage
+const getCommentForPercentage = (percentage, templates) => {
+    const defaultTemplates = [
+        { min: 90, max: 100, comment: 'An outstanding and brilliant performance. This student has demonstrated exceptional academic ability and consistency. Keep up the excellent work!' },
+        { min: 80, max: 89, comment: 'A very commendable performance. The student shows great potential and dedication to studies. Continue to maintain this high standard.' },
+        { min: 70, max: 79, comment: 'A good performance that shows understanding of the subjects. With more focused effort, this student can achieve even higher marks.' },
+        { min: 60, max: 69, comment: 'A fair performance. The student needs to put in more effort and take studies more seriously to improve.' },
+        { min: 50, max: 59, comment: 'An average performance. The student needs significant improvement. More attention to studies and consistent practice is required.' },
+        { min: 40, max: 49, comment: 'Below average performance. The student requires extra attention, tutoring, and closer monitoring to catch up.' },
+        { min: 0, max: 39, comment: 'Very poor performance. Urgent intervention is needed. Parents are advised to work closely with the school to support the student.' }
+    ];
+
+    const activeTemplates = (templates && templates.length > 0) ? templates : defaultTemplates;
+    const match = activeTemplates.find(t => percentage >= t.min && percentage <= t.max);
+    return match ? match.comment : 'Performance needs review.';
+};
+
+// Helper: Calculate student percentage from CA or test results
+const calculateStudentPercentage = async (studentId, termId, sessionId) => {
+    try {
+        // Method 1: From Continuous Assessments (primary source)
+        const caRecords = await ContinuousAssessment.find({
+            studentId: studentId,
+            termId: termId,
+            sessionId: sessionId,
+            status: 'approved'
+        });
+
+        if (caRecords && caRecords.length > 0) {
+            const totalScore = caRecords.reduce((sum, ca) => sum + (ca.totalScore || 0), 0);
+            return Math.round(totalScore / caRecords.length);
+        }
+
+        // Method 2: From Student.testResults array
+        const student = await Student.findById(studentId).select('testResults classId');
+        if (student && student.testResults && student.testResults.length > 0) {
+            const tests = await Test.find({
+                classId: student.classId,
+                isActive: true
+            }).select('_id');
+
+            const testIds = new Set(tests.map(t => t._id.toString()));
+            const validResults = student.testResults.filter(r => testIds.has(r.testId?.toString()));
+            
+            if (validResults.length > 0) {
+                const avgPercentage = validResults.reduce((sum, r) => sum + (r.percentage || 0), 0) / validResults.length;
+                return Math.round(avgPercentage);
+            }
+        }
+
+        return 0;
+    } catch (error) {
+        console.error('Error calculating percentage for student:', studentId, error);
+        return 0;
+    }
+};
+
+// GET - Get principal comments
+app.get('/principal-comments', authenticateToken, async (req, res) => {
+    try {
+        const { termId, sessionId, studentId, classId } = req.query;
+        const query = {};
+
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+        if (studentId) query.studentId = studentId;
+
+        const comments = await PrincipalComment.find(query)
+            .populate('studentId', 'firstName lastName admissionNumber classId')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name')
+            .sort({ createdAt: -1 });
+
+        let filteredComments = comments;
+        if (classId) {
+            filteredComments = comments.filter(c => {
+                const studentClassId = c.studentId?.classId?._id?.toString() || c.studentId?.classId?.toString();
+                return studentClassId === classId;
+            });
+        }
+
+        res.json({ success: true, data: filteredComments });
+    } catch (error) {
+        console.error('Error fetching principal comments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// GET - Get single principal comment
+app.get('/principal-comments/:id', authenticateToken, async (req, res) => {
+    try {
+        const comment = await PrincipalComment.findById(req.params.id)
+            .populate('studentId', 'firstName lastName admissionNumber classId')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name');
+
+        if (!comment) {
+            return res.status(404).json({ success: false, message: 'Comment not found' });
+        }
+
+        res.json({ success: true, data: comment });
+    } catch (error) {
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST - Create or update principal comment (manual)
+app.post('/principal-comments', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { studentId, termId, sessionId, comment, classTeacherComment, percentage } = req.body;
+
+        if (!studentId || !termId || !sessionId || !comment) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Student, Term, Session, and Comment are required.' 
+            });
+        }
+
+        const existingComment = await PrincipalComment.findOne({
+            studentId,
+            termId,
+            sessionId
+        });
+
+        let principalComment;
+        if (existingComment) {
+            existingComment.comment = comment;
+            if (classTeacherComment !== undefined) existingComment.classTeacherComment = classTeacherComment;
+            if (percentage !== undefined) existingComment.percentage = percentage;
+            await existingComment.save();
+            principalComment = existingComment;
+        } else {
+            principalComment = new PrincipalComment({
+                studentId,
+                termId,
+                sessionId,
+                comment,
+                classTeacherComment: classTeacherComment || '',
+                percentage: percentage || 0
+            });
+            await principalComment.save();
+        }
+
+        await principalComment.populate(['studentId', 'termId', 'sessionId']);
+
+        res.status(201).json({ 
+            success: true, 
+            message: existingComment ? 'Comment updated successfully' : 'Comment created successfully',
+            data: principalComment 
+        });
+    } catch (error) {
+        console.error('Error saving principal comment:', error);
+        if (error.code === 11000) {
+            return res.status(400).json({ success: false, message: 'Comment already exists for this student and term.' });
+        }
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// PUT - Update principal comment
+app.put('/principal-comments/:id', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { comment } = req.body;
+
+        if (!comment) {
+            return res.status(400).json({ success: false, message: 'Comment text is required' });
+        }
+
+        const updatedComment = await PrincipalComment.findByIdAndUpdate(
+            req.params.id,
+            { comment },
+            { new: true }
+        ).populate('studentId', 'firstName lastName admissionNumber classId')
+         .populate('termId', 'name')
+         .populate('sessionId', 'name');
+
+        if (!updatedComment) {
+            return res.status(404).json({ success: false, message: 'Comment not found' });
+        }
+
+        res.json({
+            success: true,
+            data: updatedComment,
+            message: 'Comment updated successfully'
+        });
+    } catch (error) {
+        console.error('Error updating principal comment:', error);
+        res.status(500).json({ success: false, message: 'Failed to update comment' });
+    }
+});
+
+// POST - Generate auto comments based on percentage using fixed templates
+app.post('/principal-comments/generate', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { termId, sessionId, classId, commentTemplates } = req.body;
+
+        if (!termId || !sessionId) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Term and Session are required.' 
+            });
+        }
+
+        // Get term/session info for class teacher comment lookup
+        const term = await Term.findById(termId).select('name session');
+        const session = await Session.findById(sessionId).select('name');
+        const termName = term?.name;
+        const sessionName = session?.name;
+
+        // Build student query
+        const studentQuery = {};
+        if (classId) studentQuery.classId = classId;
+
+        const students = await Student.find(studentQuery)
+            .select('_id firstName lastName admissionNumber classId')
+            .sort({ lastName: 1, firstName: 1 });
+
+        if (!students || students.length === 0) {
+            return res.json({
+                success: true,
+                data: [],
+                message: 'No students found for the selected filters'
+            });
+        }
+
+        const generatedComments = [];
+
+        for (const student of students) {
+            // Calculate student's overall percentage
+            const percentage = await calculateStudentPercentage(student._id, termId, sessionId);
+
+            // Get fixed comment based on percentage
+            const comment = getCommentForPercentage(percentage, commentTemplates);
+
+            // Try to get class teacher comment (uses string fields, not ObjectIds)
+            let classTeacherComment = '';
+            if (student.classId && termName && sessionName) {
+                try {
+                    const ctComment = await ClassTeacherComment.findOne({
+                        student_id: student._id,
+                        class_id: student.classId,
+                        term: termName,
+                        session: sessionName,
+                        isActive: true
+                    });
+                    if (ctComment) {
+                        classTeacherComment = ctComment.comment;
+                    }
+                } catch (ctError) {
+                    // Silently ignore if lookup fails
+                }
+            }
+
+            // Upsert the principal comment
+            const existingComment = await PrincipalComment.findOne({
+                studentId: student._id,
+                termId: termId,
+                sessionId: sessionId
+            });
+
+            let savedComment;
+
+            if (existingComment) {
+                existingComment.comment = comment;
+                existingComment.percentage = percentage;
+                if (classTeacherComment) existingComment.classTeacherComment = classTeacherComment;
+                savedComment = await existingComment.save();
+            } else {
+                savedComment = await PrincipalComment.create({
+                    studentId: student._id,
+                    termId: termId,
+                    sessionId: sessionId,
+                    classId: student.classId,
+                    comment: comment,
+                    percentage: percentage,
+                    classTeacherComment: classTeacherComment
+                });
+            }
+
+            // Populate for response
+            await savedComment.populate('studentId', 'firstName lastName admissionNumber');
+
+            generatedComments.push({
+                _id: savedComment._id,
+                studentId: savedComment.studentId,
+                termId: savedComment.termId,
+                sessionId: savedComment.sessionId,
+                classId: savedComment.classId,
+                comment: savedComment.comment,
+                percentage: savedComment.percentage,
+                classTeacherComment: savedComment.classTeacherComment,
+                createdAt: savedComment.createdAt
+            });
+        }
+
+        console.log(`[PRINCIPAL COMMENTS] Generated comments for ${generatedComments.length} students`);
+
+        res.json({
+            success: true,
+            data: generatedComments,
+            message: `Generated comments for ${generatedComments.length} students`
+        });
+
+    } catch (error) {
+        console.error('Error generating principal comments:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// DELETE - Delete principal comment
+app.delete('/principal-comments/:id', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        await PrincipalComment.findByIdAndDelete(req.params.id);
+        res.json({ success: true, message: 'Comment deleted successfully' });
+    } catch (error) {
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// ===================================================================
+// *** END OF PRINCIPAL COMMENTS ROUTES ***
+// ===================================================================
+
 app.post('/student/tests/:testId/add-questions', authenticateToken, async (req, res) => {
     try {
         const { questions } = req.body;
@@ -6742,6 +7195,257 @@ app.post('/teacher/ca/upload', authenticateToken, async (req, res) => {
     }
 });
 
+// ===================================================================
+// *** SCHOOL OPEN DAYS ROUTES ***
+// ===================================================================
+
+// GET - Get school open days for a term/session
+app.get('/attendance/school-open-days', authenticateToken, async (req, res) => {
+    try {
+        const { term_id, session_id } = req.query;
+
+        if (!term_id || !session_id) {
+            return res.status(400).json({
+                success: false,
+                message: 'term_id and session_id are required'
+            });
+        }
+
+        // Validate ObjectId format
+        if (!mongoose.Types.ObjectId.isValid(term_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid term_id format.' });
+        }
+        if (!mongoose.Types.ObjectId.isValid(session_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid session_id format.' });
+        }
+
+        const record = await SchoolOpenDays.findOne({
+            term_id: term_id,
+            session_id: session_id
+        });
+
+        if (!record) {
+            return res.json({
+                success: true,
+                data: { 
+                    times_open: 0, 
+                    term_id: term_id, 
+                    session_id: session_id 
+                }
+            });
+        }
+
+        res.json({
+            success: true,
+            data: {
+                id: record._id,
+                times_open: record.times_open,
+                term_id: record.term_id,
+                session_id: record.session_id,
+                created_at: record.createdAt,
+                updated_at: record.updatedAt
+            }
+        });
+    } catch (error) {
+        console.error('[SCHOOL OPEN DAYS] Error fetching:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// POST - Create or update school open days (upsert)
+app.post('/attendance/school-open-days', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { term_id, session_id, times_open } = req.body;
+
+        if (!term_id || !session_id || times_open === undefined) {
+            return res.status(400).json({
+                success: false,
+                message: 'term_id, session_id, and times_open are required'
+            });
+        }
+
+        // Validate ObjectId format
+        if (!mongoose.Types.ObjectId.isValid(term_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid term_id format.' });
+        }
+        if (!mongoose.Types.ObjectId.isValid(session_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid session_id format.' });
+        }
+
+        if (times_open < 0) {
+            return res.status(400).json({ success: false, message: 'times_open cannot be negative' });
+        }
+
+        if (!Number.isInteger(times_open)) {
+            return res.status(400).json({ success: false, message: 'times_open must be a whole number' });
+        }
+
+        // Validate term and session exist
+        const [termExists, sessionExists] = await Promise.all([
+            Term.findById(term_id),
+            Session.findById(session_id)
+        ]);
+
+        if (!termExists) {
+            return res.status(404).json({ success: false, message: 'Term not found.' });
+        }
+        if (!sessionExists) {
+            return res.status(404).json({ success: false, message: 'Session not found.' });
+        }
+
+        // Upsert: create or update
+        const record = await SchoolOpenDays.findOneAndUpdate(
+            { term_id: term_id, session_id: session_id },
+            { times_open: times_open },
+            { new: true, upsert: true, runValidators: true }
+        );
+
+        console.log(`[SCHOOL OPEN DAYS] Set to ${times_open} days for term ${term_id}, session ${session_id}`);
+
+        res.status(201).json({
+            success: true,
+            message: 'School open days set successfully',
+            data: {
+                id: record._id,
+                times_open: record.times_open,
+                term_id: record.term_id,
+                session_id: record.session_id,
+                created_at: record.createdAt,
+                updated_at: record.updatedAt
+            }
+        });
+    } catch (error) {
+        console.error('[SCHOOL OPEN DAYS] Error creating/updating:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// PUT - Update school open days (supports increment)
+app.put('/attendance/school-open-days', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { term_id, session_id, times_open, increment } = req.body;
+
+        if (!term_id || !session_id) {
+            return res.status(400).json({
+                success: false,
+                message: 'term_id and session_id are required'
+            });
+        }
+
+        // Validate ObjectId format
+        if (!mongoose.Types.ObjectId.isValid(term_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid term_id format.' });
+        }
+        if (!mongoose.Types.ObjectId.isValid(session_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid session_id format.' });
+        }
+
+        let record;
+
+        if (increment) {
+            // Increment existing value by 1
+            record = await SchoolOpenDays.findOneAndUpdate(
+                { term_id: term_id, session_id: session_id },
+                { $inc: { times_open: 1 } },
+                { new: true, upsert: true }
+            );
+
+            console.log(`[SCHOOL OPEN DAYS] Incremented to ${record.times_open} days`);
+        } else if (times_open !== undefined) {
+            // Set specific value
+            if (times_open < 0) {
+                return res.status(400).json({ success: false, message: 'times_open cannot be negative' });
+            }
+
+            record = await SchoolOpenDays.findOneAndUpdate(
+                { term_id: term_id, session_id: session_id },
+                { times_open: times_open },
+                { new: true, upsert: true, runValidators: true }
+            );
+
+            console.log(`[SCHOOL OPEN DAYS] Set to ${times_open} days`);
+        } else {
+            return res.status(400).json({
+                success: false,
+                message: 'Either times_open or increment must be provided'
+            });
+        }
+
+        res.json({
+            success: true,
+            message: 'School open days updated successfully',
+            data: {
+                id: record._id,
+                times_open: record.times_open,
+                term_id: record.term_id,
+                session_id: record.session_id,
+                created_at: record.createdAt,
+                updated_at: record.updatedAt
+            }
+        });
+    } catch (error) {
+        console.error('[SCHOOL OPEN DAYS] Error updating:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// DELETE - Delete school open days record
+app.delete('/attendance/school-open-days', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { term_id, session_id } = req.query;
+
+        if (!term_id || !session_id) {
+            return res.status(400).json({
+                success: false,
+                message: 'term_id and session_id are required'
+            });
+        }
+
+        // Validate ObjectId format
+        if (!mongoose.Types.ObjectId.isValid(term_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid term_id format.' });
+        }
+        if (!mongoose.Types.ObjectId.isValid(session_id)) {
+            return res.status(400).json({ success: false, message: 'Invalid session_id format.' });
+        }
+
+        const result = await SchoolOpenDays.findOneAndDelete({
+            term_id: term_id,
+            session_id: session_id
+        });
+
+        if (!result) {
+            return res.status(404).json({ success: false, message: 'Record not found' });
+        }
+
+        console.log(`[SCHOOL OPEN DAYS] Deleted record for term ${term_id}, session ${session_id}`);
+
+        res.json({
+            success: true,
+            message: 'School open days deleted successfully'
+        });
+    } catch (error) {
+        console.error('[SCHOOL OPEN DAYS] Error deleting:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// ===================================================================
+// *** END OF SCHOOL OPEN DAYS ROUTES ***
+// ===================================================================
+
 // POST - Bulk upload CA for multiple students (assignment-protected)
 app.post('/teacher/ca/upload/bulk', authenticateToken, async (req, res) => {
     try {
@@ -6967,6 +7671,214 @@ app.put('/teacher/ca/submit/:classId/:subjectId', authenticateToken, async (req,
     }
 });
 
+// ===================================================================
+// *** STUDENT ATTENDANCE COUNTS ROUTE ***
+// ===================================================================
+// ===================================================================
+// *** ATTENDANCE INPUT & COUNTS ROUTES ***
+// ===================================================================
+
+// POST - Create or update (upsert) attendance for a single student
+app.post('/attendance', authenticateToken, async (req, res) => {
+    try {
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const { student_id, class_id, term, session, times_present, teacher_id } = req.body;
+
+        if (!student_id || !class_id || !term || !session || times_present === undefined) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Student ID, Class ID, Term, Session, and Times Present are required.' 
+            });
+        }
+
+        const validTimesPresent = Math.max(0, parseInt(times_present, 10) || 0);
+
+        // Verify teacher is the class teacher if role is teacher
+        if (req.user.role === 'teacher') {
+            const classData = await Class.findById(class_id);
+            if (!classData || classData.teacherId.toString() !== req.user.id.toString()) {
+                return res.status(403).json({ 
+                    success: false, 
+                    message: 'Access denied. You are not the class teacher for this class.' 
+                });
+            }
+        }
+
+        // Upsert: Create or update the attendance record
+        const record = await Attendance.findOneAndUpdate(
+            { 
+                student_id: student_id, 
+                class_id: class_id, 
+                term: term, 
+                session: session 
+            },
+            { 
+                times_present: validTimesPresent,
+                teacher_id: teacher_id || req.user.id
+            },
+            { new: true, upsert: true, runValidators: true }
+        );
+
+        res.json({ 
+            success: true, 
+            message: 'Attendance saved successfully', 
+            data: record 
+        });
+    } catch (error) {
+        console.error('[ATTENDANCE UPSERT] Error:', error);
+        if (error.code === 11000) {
+            return res.status(400).json({ success: false, message: 'Attendance record already exists for this student/term/session.' });
+        }
+        res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+});
+
+// GET - Get attendance counts per student for a class (used by MyStudents component)
+app.get('/attendance/class/:classId/student-counts', authenticateToken, async (req, res) => {
+    try {
+        const { classId } = req.params;
+        const { term, session } = req.query;
+
+        if (!mongoose.Types.ObjectId.isValid(classId)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Valid class ID is required' 
+            });
+        }
+
+        const filter = { class_id: new mongoose.Types.ObjectId(classId) };
+        if (term) filter.term = term;
+        if (session) filter.session = session;
+
+        // Aggregate attendance by student - sum times_present
+        const attendanceCounts = await Attendance.aggregate([
+            { $match: filter },
+            {
+                $group: {
+                    _id: '$student_id',
+                    times_present: { $sum: { $ifNull: ['$times_present', 0] } }
+                }
+            },
+            {
+                $project: {
+                    student_id: '$_id',
+                    times_present: 1,
+                    _id: 0
+                }
+            }
+        ]);
+
+        // Also get school open days for context
+        let schoolOpenDays = null;
+        if (term && session) {
+            try {
+                const termDoc = await Term.findOne({ name: term, isActive: true });
+                const sessionDoc = await Session.findOne({ name: session, isActive: true });
+
+                if (termDoc && sessionDoc) {
+                    const openDaysRecord = await SchoolOpenDays.findOne({
+                        term_id: termDoc._id,
+                        session_id: sessionDoc._id
+                    });
+                    if (openDaysRecord) {
+                        schoolOpenDays = openDaysRecord.times_open;
+                    }
+                }
+            } catch (openDaysError) {
+                console.log('Could not fetch school open days:', openDaysError.message);
+            }
+        }
+
+        res.json({ 
+            success: true, 
+            data: attendanceCounts,
+            schoolOpenDays: schoolOpenDays
+        });
+    } catch (error) {
+        console.error('Error fetching student attendance counts:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Failed to fetch attendance counts' 
+        });
+    }
+});
+app.get('/attendance/class/:classId/student-counts', authenticateToken, async (req, res) => {
+    try {
+        const { classId } = req.params;
+        const { term, session } = req.query;
+
+        if (!mongoose.Types.ObjectId.isValid(classId)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Valid class ID is required' 
+            });
+        }
+
+        // Build filter - matching by string names for term/session
+        const filter = { class_id: new mongoose.Types.ObjectId(classId) };
+        if (term) filter.term = term;
+        if (session) filter.session = session;
+
+        // Aggregate attendance by student - sum times_present
+        const attendanceCounts = await Attendance.aggregate([
+            { $match: filter },
+            {
+                $group: {
+                    _id: '$student_id',
+                    times_present: { $sum: { $ifNull: ['$times_present', 0] } }
+                }
+            },
+            {
+                $project: {
+                    student_id: '$_id',
+                    times_present: 1,
+                    _id: 0
+                }
+            }
+        ]);
+
+        // Also get school open days for context (if available)
+        let schoolOpenDays = null;
+        if (term && session) {
+            try {
+                const termDoc = await Term.findOne({ name: term, isActive: true });
+                const sessionDoc = await Session.findOne({ name: session, isActive: true });
+
+                if (termDoc && sessionDoc) {
+                    const openDaysRecord = await SchoolOpenDays.findOne({
+                        term_id: termDoc._id,
+                        session_id: sessionDoc._id
+                    });
+                    if (openDaysRecord) {
+                        schoolOpenDays = openDaysRecord.times_open;
+                    }
+                }
+            } catch (openDaysError) {
+                // Don't fail the whole request if school open days lookup fails
+                console.log('Could not fetch school open days:', openDaysError.message);
+            }
+        }
+
+        res.json({ 
+            success: true, 
+            data: attendanceCounts,
+            schoolOpenDays: schoolOpenDays
+        });
+    } catch (error) {
+        console.error('Error fetching student attendance counts:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Failed to fetch attendance counts' 
+        });
+    }
+});
+// ===================================================================
+// *** END OF STUDENT ATTENDANCE COUNTS ROUTE ***
+// ===================================================================
+
 // GET - Teacher's own CA submissions and their status
 app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
     try {
@@ -7085,6 +7997,753 @@ app.delete('/teacher/ca/:id', authenticateToken, async (req, res) => {
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
+// ===================================================================
+// *** REPORT CARD STATUS ROUTES ***
+// ===================================================================
+
+// GET - Get report card readiness status for ALL classes at once
+// This replaces individual API calls per class card (N+1 problem fix)
+app.get('/report-cards/status', authenticateToken, async (req, res) => {
+    try {
+        const { termId } = req.query;
+
+        if (!termId) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'termId is required' 
+            });
+        }
+
+        if (!mongoose.Types.ObjectId.isValid(termId)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Invalid termId format' 
+            });
+        }
+
+        // Get term with session
+        const term = await Term.findById(termId).populate('session', 'name');
+        if (!term) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Term not found' 
+            });
+        }
+
+        const session = term.session;
+        if (!session) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Term has no session assigned' 
+            });
+        }
+
+        const termName = term.name;
+        const sessionName = session.name;
+
+        // Get all active classes
+        const classes = await Class.find({ isActive: true }).select('_id');
+        const classIds = classes.map(c => c._id);
+
+        // PARALLEL QUERIES - Much faster than N individual calls
+        const [classTeacherComments, teacherComments] = await Promise.all([
+            // Class Teacher Comments - uses string term/session
+            ClassTeacherComment.aggregate([
+                { 
+                    $match: { 
+                        class_id: { $in: classIds },
+                        term: termName,
+                        session: sessionName,
+                        isActive: true
+                    } 
+                },
+                { 
+                    $group: {
+                        _id: '$class_id',
+                        count: { $sum: 1 }
+                    }
+                }
+            ]),
+
+            // Teacher Comments - uses ObjectId termId/sessionId
+            TeacherComment.aggregate([
+                { 
+                    $match: { 
+                        classId: { $in: classIds },
+                        termId: new mongoose.Types.ObjectId(termId),
+                        sessionId: session._id,
+                        isActive: true
+                    } 
+                },
+                { 
+                    $group: {
+                        _id: '$classId',
+                        totalComments: { $sum: 1 },
+                        uniqueSubjects: { $addToSet: '$subjectId' }
+                    }
+                }
+            ])
+        ]);
+
+        // Build status map
+        const statusMap = {};
+
+        // Initialize all classes with 0 counts
+        classIds.forEach(classId => {
+            statusMap[classId.toString()] = {
+                classTeacherCommentCount: 0,
+                teacherCommentCount: 0,
+                uniqueSubjectsCount: 0
+            };
+        });
+
+        // Add class teacher comment counts
+        classTeacherComments.forEach(item => {
+            const classId = item._id.toString();
+            if (statusMap[classId]) {
+                statusMap[classId].classTeacherCommentCount = item.count;
+            }
+        });
+
+        // Add teacher comment counts
+        teacherComments.forEach(item => {
+            const classId = item._id.toString();
+            if (statusMap[classId]) {
+                statusMap[classId].teacherCommentCount = item.totalComments;
+                statusMap[classId].uniqueSubjectsCount = item.uniqueSubjects 
+                    ? item.uniqueSubjects.length 
+                    : 0;
+            }
+        });
+
+        console.log(`[REPORT CARD STATUS] Fetched status for ${classIds.length} classes, term: ${termName}`);
+
+        res.json({
+            success: true,
+            data: statusMap,
+            meta: {
+                termId: termId,
+                termName: termName,
+                sessionName: sessionName,
+                totalClasses: classIds.length,
+                classesWithClassTeacherComments: classTeacherComments.length,
+                classesWithTeacherComments: teacherComments.length
+            }
+        });
+    } catch (error) {
+        console.error('[REPORT CARD STATUS] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// GET - Get complete report card data for one or more classes
+// Used by the print view to render report cards
+app.get('/report-cards/print-data', authenticateToken, async (req, res) => {
+    try {
+        const { termId, classIds } = req.query;
+
+        if (!termId) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'termId is required' 
+            });
+        }
+
+        if (!classIds) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'classIds is required (comma-separated)' 
+            });
+        }
+
+        // Parse and validate class IDs
+        const parsedClassIds = classIds.split(',').filter(id => {
+            return mongoose.Types.ObjectId.isValid(id.trim());
+        }).map(id => new mongoose.Types.ObjectId(id.trim()));
+
+        if (parsedClassIds.length === 0) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'No valid class IDs provided' 
+            });
+        }
+
+        if (!mongoose.Types.ObjectId.isValid(termId)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Invalid termId format' 
+            });
+        }
+
+        // Get term with session
+        const term = await Term.findById(termId).populate('session', 'name');
+        if (!term) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Term not found' 
+            });
+        }
+
+        const session = term.session;
+        if (!session) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Term has no session assigned' 
+            });
+        }
+
+        const termName = term.name;
+        const sessionName = session.name;
+
+        // Get all classes with their info
+        const classes = await Class.find({ 
+            _id: { $in: parsedClassIds } 
+        })
+            .populate('teacherId', 'firstName lastName')
+            .populate('subjects', 'name code')
+            .sort({ name: 1, section: 1 });
+
+        if (classes.length === 0) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'No classes found' 
+            });
+        }
+
+        // Get all students in these classes
+        const students = await Student.find({ 
+            classId: { $in: parsedClassIds } 
+        })
+            .select('firstName lastName admissionNumber gender classId')
+            .sort({ lastName: 1, firstName: 1 });
+
+        const studentIds = students.map(s => s._id);
+
+        // PARALLEL DATA FETCHING - All at once for speed
+        const [
+            assessments,
+            teacherComments,
+            classTeacherComments,
+            principalComments,
+            attendanceData,
+            schoolOpenDays
+        ] = await Promise.all([
+            // Continuous Assessments (scores/grades)
+            ContinuousAssessment.find({
+                studentId: { $in: studentIds },
+                termId: new mongoose.Types.ObjectId(termId),
+                sessionId: session._id,
+                status: 'approved'
+            })
+                .populate('subjectId', 'name code')
+                .populate('teacherId', 'firstName lastName'),
+
+            // Teacher Comments (subject remarks)
+            TeacherComment.find({
+                studentId: { $in: studentIds },
+                termId: new mongoose.Types.ObjectId(termId),
+                sessionId: session._id,
+                status: 'approved'
+            })
+                .populate('subjectId', 'name code')
+                .populate('teacherId', 'firstName lastName'),
+
+            // Class Teacher Comments
+            ClassTeacherComment.find({
+                student_id: { $in: studentIds },
+                term: termName,
+                session: sessionName,
+                isActive: true
+            })
+                .populate('student_id', 'firstName lastName admissionNumber')
+                .populate('class_id', 'name level section')
+                .populate('teacher_id', 'firstName lastName'),
+
+            // Principal Comments
+            PrincipalComment.find({
+                studentId: { $in: studentIds },
+                termId: new mongoose.Types.ObjectId(termId),
+                sessionId: session._id,
+                isActive: true
+            })
+                .populate('studentId', 'firstName lastName admissionNumber'),
+
+            // Attendance data
+            Attendance.find({
+                student_id: { $in: studentIds },
+                term: termName,
+                session: sessionName
+            }),
+
+            // School open days for this term/session
+            SchoolOpenDays.findOne({
+                term_id: new mongoose.Types.ObjectId(termId),
+                session_id: session._id
+            })
+        ]);
+
+        // Build lookup maps for O(1) access
+        const classMap = {};
+        classes.forEach(c => { classMap[c._id.toString()] = c; });
+
+        const assessmentMap = {}; // key: studentId-subjectId
+        assessments.forEach(a => {
+            const key = `${a.studentId}-${a.subjectId}`;
+            assessmentMap[key] = a;
+        });
+
+        const teacherCommentMap = {}; // key: studentId-subjectId
+        teacherComments.forEach(tc => {
+            const key = `${tc.studentId}-${tc.subjectId}`;
+            teacherCommentMap[key] = tc;
+        });
+
+        const classTeacherCommentMap = {}; // key: studentId
+        classTeacherComments.forEach(ctc => {
+            const studentId = ctc.student_id?._id?.toString() || ctc.student_id?.toString();
+            if (studentId) {
+                classTeacherCommentMap[studentId] = ctc;
+            }
+        });
+
+        const principalCommentMap = {}; // key: studentId
+        principalComments.forEach(pc => {
+            const studentId = pc.studentId?._id?.toString() || pc.studentId?.toString();
+            if (studentId) {
+                principalCommentMap[studentId] = pc;
+            }
+        });
+
+        const attendanceMap = {}; // key: studentId
+        attendanceData.forEach(att => {
+            const studentId = att.student_id?.toString();
+            if (studentId) {
+                attendanceMap[studentId] = att.times_present || 0;
+            }
+        });
+
+        const timesOpen = schoolOpenDays?.times_open || 0;
+
+        // Build student report cards
+        const studentReports = [];
+
+        // Group students by class for position calculation
+        const classStudentAverages = {};
+
+        students.forEach(student => {
+            const classId = student.classId.toString();
+            if (!classStudentAverages[classId]) {
+                classStudentAverages[classId] = [];
+            }
+
+            // Get all assessments for this student
+            const studentAssessments = assessments.filter(
+                a => a.studentId.toString() === student._id.toString()
+            );
+
+            // Calculate average
+            const totalScore = studentAssessments.reduce((sum, a) => sum + a.totalScore, 0);
+            const average = studentAssessments.length > 0 
+                ? totalScore / studentAssessments.length 
+                : 0;
+
+            classStudentAverages[classId].push({
+                studentId: student._id.toString(),
+                average
+            });
+        });
+
+        // Calculate positions within each class
+        Object.keys(classStudentAverages).forEach(classId => {
+            const sorted = classStudentAverages[classId].sort((a, b) => b.average - a.average);
+            const positionMap = {};
+            sorted.forEach((item, index) => {
+                positionMap[item.studentId] = index + 1;
+            });
+            classStudentAverages[classId].positionMap = positionMap;
+            classStudentAverages[classId].totalInClass = sorted.length;
+        });
+
+        // Build final report cards
+        students.forEach(student => {
+            const classId = student.classId.toString();
+            const classData = classMap[classId];
+            const studentId = student._id.toString();
+
+            // Get assessments for this student
+            const studentAssessments = assessments.filter(
+                a => a.studentId.toString() === studentId
+            );
+
+            // Build subjects array with scores and comments
+            const subjects = studentAssessments.map(a => {
+                const subjectId = a.subjectId?._id?.toString() || a.subjectId?.toString();
+                const commentKey = `${studentId}-${subjectId}`;
+                const teacherComment = teacherCommentMap[commentKey];
+
+                return {
+                    subjectId: a.subjectId?._id,
+                    subjectName: a.subjectId?.name || 'Unknown',
+                    subjectCode: a.subjectId?.code || '',
+                    teacherName: a.teacherId 
+                        ? `${a.teacherId.firstName} ${a.teacherId.lastName}` 
+                        : '',
+                    testScore: a.testScore || 0,
+                    noteTakingScore: a.noteTakingScore || 0,
+                    assignmentScore: a.assignmentScore || 0,
+                    totalCA: a.totalCA || 0,
+                    examScore: a.examScore || 0,
+                    totalScore: a.totalScore || 0,
+                    grade: a.grade || '',
+                    remark: a.remark || '',
+                    teacherComment: teacherComment?.comment || '',
+                    effortRating: teacherComment?.effortRating || '',
+                    behaviourRating: teacherComment?.behaviourRating || ''
+                };
+            }).sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+
+            // Calculate totals and average
+            const totalScore = studentAssessments.reduce((sum, a) => sum + a.totalScore, 0);
+            const averageScore = studentAssessments.length > 0 
+                ? Math.round(totalScore / studentAssessments.length * 100) / 100 
+                : 0;
+
+            // Get position
+            const positionMap = classStudentAverages[classId]?.positionMap || {};
+            const position = positionMap[studentId] || 0;
+            const totalInClass = classStudentAverages[classId]?.totalInClass || 0;
+
+            // Get class teacher comment
+            const classTeacherComment = classTeacherCommentMap[studentId];
+
+            // Get principal comment
+            const principalComment = principalCommentMap[studentId];
+
+            // Get attendance
+            const timesPresent = attendanceMap[studentId] || 0;
+
+            studentReports.push({
+                student: {
+                    _id: student._id,
+                    firstName: student.firstName,
+                    lastName: student.lastName,
+                    admissionNumber: student.admissionNumber,
+                    gender: student.gender
+                },
+                class: {
+                    _id: classData._id,
+                    name: classData.name,
+                    level: classData.level,
+                    section: classData.section,
+                    classTeacher: classData.teacherId 
+                        ? `${classData.teacherId.firstName} ${classData.teacherId.lastName}` 
+                        : ''
+                },
+                subjects,
+                statistics: {
+                    totalSubjects: subjects.length,
+                    totalScore,
+                    averageScore,
+                    position,
+                    totalInClass
+                },
+                attendance: {
+                    timesPresent,
+                    timesOpen,
+                    percentage: timesOpen > 0 
+                        ? Math.round((timesPresent / timesOpen) * 100) 
+                        : 0
+                },
+                classTeacherComment: classTeacherComment?.comment || '',
+                principalComment: principalComment?.comment || '',
+                term: {
+                    _id: term._id,
+                    name: term.name,
+                    nextTermBegins: term.nextTermBegins
+                },
+                session: {
+                    _id: session._id,
+                    name: session.name
+                }
+            });
+        });
+
+        // Group by class for organized output
+        const reportsByClass = {};
+        studentReports.forEach(report => {
+            const classId = report.class._id.toString();
+            if (!reportsByClass[classId]) {
+                reportsByClass[classId] = {
+                    classInfo: report.class,
+                    students: []
+                };
+            }
+            reportsByClass[classId].students.push(report);
+        });
+
+        console.log(`[REPORT CARD PRINT] Generated ${studentReports.length} report cards for ${classes.length} classes`);
+
+        res.json({
+            success: true,
+            data: {
+                term: {
+                    _id: term._id,
+                    name: term.name,
+                    nextTermBegins: term.nextTermBegins
+                },
+                session: {
+                    _id: session._id,
+                    name: session.name
+                },
+                classes: Object.values(reportsByClass),
+                allStudents: studentReports,
+                meta: {
+                    totalClasses: classes.length,
+                    totalStudents: studentReports.length,
+                    generatedAt: new Date().toISOString()
+                }
+            }
+        });
+    } catch (error) {
+        console.error('[REPORT CARD PRINT DATA] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// GET - Get single student's complete report card (for individual printing)
+app.get('/report-cards/student-print/:studentId', authenticateToken, async (req, res) => {
+    try {
+        const { studentId } = req.params;
+        const { termId, sessionId } = req.query;
+
+        if (!mongoose.Types.ObjectId.isValid(studentId)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Invalid student ID format' 
+            });
+        }
+
+        const student = await Student.findById(studentId)
+            .populate('classId', 'name level section teacherId');
+
+        if (!student) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Student not found' 
+            });
+        }
+
+        // Get term
+        let term;
+        if (termId) {
+            term = await Term.findById(termId).populate('session', 'name');
+        } else {
+            term = await Term.findOne({ status: 'active', isActive: true }).populate('session', 'name');
+        }
+
+        if (!term) {
+            term = await Term.findOne({ isActive: true }).sort({ startDate: -1 }).populate('session', 'name');
+        }
+
+        if (!term) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'No term found' 
+            });
+        }
+
+        const session = sessionId 
+            ? await Session.findById(sessionId) 
+            : term.session;
+
+        if (!session) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'No session found' 
+            });
+        }
+
+        const termName = term.name;
+        const sessionName = session.name;
+
+        // Parallel fetch all data
+        const [
+            assessments,
+            teacherComments,
+            classTeacherComment,
+            principalComment,
+            attendance,
+            schoolOpenDays
+        ] = await Promise.all([
+            ContinuousAssessment.find({
+                studentId,
+                termId: term._id,
+                sessionId: session._id,
+                status: 'approved'
+            }).populate('subjectId', 'name code').populate('teacherId', 'firstName lastName'),
+
+            TeacherComment.find({
+                studentId,
+                termId: term._id,
+                sessionId: session._id,
+                status: 'approved'
+            }).populate('subjectId', 'name code').populate('teacherId', 'firstName lastName'),
+
+            ClassTeacherComment.findOne({
+                student_id: studentId,
+                term: termName,
+                session: sessionName,
+                isActive: true
+            }).populate('teacher_id', 'firstName lastName'),
+
+            PrincipalComment.findOne({
+                studentId,
+                termId: term._id,
+                sessionId: session._id,
+                isActive: true
+            }),
+
+            Attendance.findOne({
+                student_id: studentId,
+                term: termName,
+                session: sessionName
+            }),
+
+            SchoolOpenDays.findOne({
+                term_id: term._id,
+                session_id: session._id
+            })
+        ]);
+
+        // Build subjects array
+        const subjects = assessments.map(a => {
+            const subjectId = a.subjectId?._id?.toString();
+            const comment = teacherComments.find(
+                tc => tc.subjectId?._id?.toString() === subjectId
+            );
+
+            return {
+                subjectId: a.subjectId?._id,
+                subjectName: a.subjectId?.name || 'Unknown',
+                subjectCode: a.subjectId?.code || '',
+                teacherName: a.teacherId 
+                    ? `${a.teacherId.firstName} ${a.teacherId.lastName}` 
+                    : '',
+                testScore: a.testScore || 0,
+                noteTakingScore: a.noteTakingScore || 0,
+                assignmentScore: a.assignmentScore || 0,
+                totalCA: a.totalCA || 0,
+                examScore: a.examScore || 0,
+                totalScore: a.totalScore || 0,
+                grade: a.grade || '',
+                remark: a.remark || '',
+                teacherComment: comment?.comment || '',
+                effortRating: comment?.effortRating || '',
+                behaviourRating: comment?.behaviourRating || ''
+            };
+        }).sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+
+        // Calculate position in class
+        const classStudents = await Student.find({ classId: student.classId }).select('_id');
+        const classStudentIds = classStudents.map(s => s._id);
+
+        const allClassAssessments = await ContinuousAssessment.find({
+            studentId: { $in: classStudentIds },
+            termId: term._id,
+            sessionId: session._id,
+            status: 'approved'
+        });
+
+        const studentAverages = {};
+        allClassAssessments.forEach(a => {
+            if (!studentAverages[a.studentId]) {
+                studentAverages[a.studentId] = { total: 0, count: 0 };
+            }
+            studentAverages[a.studentId].total += a.totalScore;
+            studentAverages[a.studentId].count++;
+        });
+
+        const classAverages = Object.entries(studentAverages)
+            .map(([id, data]) => ({
+                studentId: id,
+                average: data.count > 0 ? data.total / data.count : 0
+            }))
+            .sort((a, b) => b.average - a.average);
+
+        const position = classAverages.findIndex(
+            a => a.studentId.toString() === studentId
+        ) + 1;
+
+        // Calculate totals
+        const totalScore = assessments.reduce((sum, a) => sum + a.totalScore, 0);
+        const averageScore = assessments.length > 0 
+            ? Math.round(totalScore / assessments.length * 100) / 100 
+            : 0;
+
+        const timesPresent = attendance?.times_present || 0;
+        const timesOpen = schoolOpenDays?.times_open || 0;
+
+        res.json({
+            success: true,
+            data: {
+                student: {
+                    _id: student._id,
+                    firstName: student.firstName,
+                    lastName: student.lastName,
+                    admissionNumber: student.admissionNumber,
+                    gender: student.gender,
+                    class: student.classId
+                },
+                term: {
+                    _id: term._id,
+                    name: term.name,
+                    nextTermBegins: term.nextTermBegins
+                },
+                session: {
+                    _id: session._id,
+                    name: session.name
+                },
+                subjects,
+                statistics: {
+                    totalSubjects: subjects.length,
+                    totalScore,
+                    averageScore,
+                    position,
+                    totalInClass: classAverages.length
+                },
+                attendance: {
+                    timesPresent,
+                    timesOpen,
+                    percentage: timesOpen > 0 
+                        ? Math.round((timesPresent / timesOpen) * 100) 
+                        : 0
+                },
+                classTeacherComment: classTeacherComment?.comment || '',
+                classTeacherName: classTeacherComment?.teacher_id 
+                    ? `${classTeacherComment.teacher_id.firstName} ${classTeacherComment.teacher_id.lastName}` 
+                    : (student.classId?.teacherId 
+                        ? `${student.classId.teacherId.firstName} ${student.classId.teacherId.lastName}` 
+                        : ''),
+                principalComment: principalComment?.comment || ''
+            }
+        });
+    } catch (error) {
+        console.error('[REPORT CARD STUDENT PRINT] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
 
 
 // Bulk create/update CA for multiple students
@@ -7192,6 +8851,8 @@ app.post('/continuous-assessments/bulk', authenticateToken, async (req, res) => 
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
+
+
 
 // ===================================================================
 // *** TEACHER CA UPLOAD ROUTES (Assignment-Protected) ***
@@ -8293,9 +9954,16 @@ app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
 // GET TEACHER CA SUBJECTS COUNT
 // Endpoint: GET /teacher/ca/subjects-count
 // ============================================
+// ============================================
+// GET TEACHER CA SUBJECTS COUNT
+// Endpoint: GET /teacher/ca/subjects-count
+// ============================================
+// ============================================
+// GET TEACHER CA SUBJECTS COUNT
+// Endpoint: GET /teacher/ca/subjects-count
+// ============================================
 app.get('/teacher/ca/subjects-count', authenticateToken, async (req, res) => {
     try {
-        // 1. Ensure the user is a teacher
         if (req.user.role !== 'teacher') {
             return res.status(403).json({ 
                 success: false, 
@@ -8303,31 +9971,70 @@ app.get('/teacher/ca/subjects-count', authenticateToken, async (req, res) => {
             });
         }
 
-        const teacherId = req.user.id; // Assuming req.user.id is set by your authenticateToken middleware
+        const teacherId = req.user.id;
 
-        // 2. Count distinct subjects where this teacher has entered CA scores
-        // This assumes your ContinuousAssessment model/table has a 'subject_id' column
-        const subjectsCount = await ContinuousAssessment.countDocuments({
-            distinct: true,
-            col: 'subject_id', // Count unique subject IDs
-            where: { 
-                teacher_id: teacherId 
-            }
+        // 1. Get total subjects assigned to this teacher
+        const totalAssignments = await TeacherAssignment.countDocuments({
+            teacher_id: teacherId,
+            isActive: true
         });
 
-        // 3. Return the exact format expected by the frontend
+        console.log(`[CA SUBJECTS COUNT] Teacher ${teacherId} has ${totalAssignments} total assignments`);
+
+        // 2. Get active term for filtering CA entries
+        let termFilter = {};
+        let termInfo = null;
+        try {
+            const activeTerm = await Term.findOne({ status: 'active', isActive: true });
+            if (activeTerm) {
+                termFilter = { termId: activeTerm._id };
+                termInfo = activeTerm._id;
+                console.log(`[CA SUBJECTS COUNT] Filtering by active term: ${activeTerm._id}`);
+            } else {
+                console.log(`[CA SUBJECTS COUNT] No active term found, counting all CA entries`);
+            }
+        } catch (err) {
+            console.log(`[CA SUBJECTS COUNT] Error finding active term: ${err.message}`);
+        }
+
+        // 3. Get count of unique class-subject combinations with CA entries
+        const caResult = await ContinuousAssessment.aggregate([
+            {
+                $match: {
+                    teacherId: new mongoose.Types.ObjectId(teacherId),
+                    ...termFilter
+                }
+            },
+            {
+                $group: {
+                    _id: {
+                        classId: '$classId',
+                        subjectId: '$subjectId'
+                    }
+                }
+            },
+            { $count: 'total' }
+        ]);
+
+        const completedSubjects = caResult.length > 0 ? caResult[0].total : 0;
+        const pendingSubjects = Math.max(0, totalAssignments - completedSubjects);
+
+        console.log(`[CA SUBJECTS COUNT] Result - Total: ${totalAssignments}, Completed: ${completedSubjects}, Pending: ${pendingSubjects}`);
+
         res.status(200).json({
             success: true,
             data: {
-                subjectsCount: subjectsCount
+                totalSubjects: totalAssignments,
+                completedSubjects: completedSubjects,
+                pendingSubjects: pendingSubjects
             }
         });
 
     } catch (error) {
-        console.error('Error fetching CA subjects count:', error);
+        console.error('[CA SUBJECTS COUNT] Error:', error);
         res.status(500).json({ 
             success: false, 
-            message: 'Internal server error while fetching subjects count.' 
+            message: 'Failed to get CA subjects count' 
         });
     }
 });
@@ -8343,6 +10050,254 @@ const validateObjectId = (req, res, next) => {
     }
     next();
 };
+
+// ===================================================================
+// *** ADMIN CA TEACHER PROGRESS ROUTE ***
+// ===================================================================
+
+// GET /admin/ca/teacher-progress
+// Returns CA completion status for all teachers and their assigned subjects
+// ===================================================================
+// *** ADMIN CA TEACHER PROGRESS ROUTE ***
+// ===================================================================
+
+// GET /admin/ca/teacher-progress
+// Returns CA completion status for all teachers and their assigned subjects
+app.get('/admin/ca/teacher-progress', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const { termId, sessionId, classId } = req.query;
+
+        // 1. Get active term/session if not specified
+        let term, session;
+
+        if (termId) {
+            term = await Term.findById(termId);
+        }
+        if (!term) {
+            term = await Term.findOne({ status: 'active', isActive: true });
+        }
+        if (!term) {
+            term = await Term.findOne({ isActive: true }).sort({ startDate: -1 });
+        }
+
+        if (sessionId) {
+            session = await Session.findById(sessionId);
+        }
+        if (!session && term) {
+            session = term.session ? await Session.findById(term.session) : null;
+        }
+        if (!session) {
+            session = await Session.findOne({ isActive: true }).sort({ name: -1 });
+        }
+
+        if (!session) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'No session found. Please create a session first.' 
+            });
+        }
+
+        // 2. Get all active teacher assignments
+        const assignmentQuery = { isActive: true };
+        if (classId) assignmentQuery.class_id = classId;
+
+        const assignments = await TeacherAssignment.find(assignmentQuery)
+            .populate('teacher_id', 'firstName lastName email username phone')
+            .populate('class_id', 'name level section')
+            .populate('subject_id', 'name code')
+            .sort({ 'teacher_id.firstName': 1, 'teacher_id.lastName': 1 });
+
+        if (assignments.length === 0) {
+            return res.json({
+                success: true,
+                data: {
+                    summary: {
+                        totalTeachers: 0,
+                        teachersWithCA: 0,
+                        totalAssignments: 0,
+                        assignmentsWithCA: 0,
+                        completionPercentage: 0
+                    },
+                    termInfo: null,
+                    sessionInfo: null,
+                    teachers: []
+                }
+            });
+        }
+
+        // 3. Get CA entries for this term/session
+        const caQuery = {
+            termId: term._id,
+            sessionId: session._id
+        };
+
+        const caEntries = await ContinuousAssessment.find(caQuery)
+            .select('teacherId classId subjectId studentId');
+
+        // 4. Build CA lookup map: "teacherId::classId::subjectId" -> count of students
+        const caMap = {};
+        caEntries.forEach(ca => {
+            const key = `${ca.teacherId}::${ca.classId}::${ca.subjectId}`;
+            if (!caMap[key]) {
+                caMap[key] = new Set();
+            }
+            caMap[key].add(ca.studentId.toString());
+        });
+
+        // 5. Get student counts per class for context
+        const classIds = [...new Set(
+            assignments
+                .map(a => a.class_id)
+                .filter(c => c != null)  // ✅ FIX: Filter out nulls
+                .map(c => c._id.toString())
+        )];
+        const studentCounts = classIds.length > 0 ? await Student.aggregate([
+            { $match: { classId: { $in: classIds.map(id => new mongoose.Types.ObjectId(id)) } } },
+            { $group: { _id: '$classId', count: { $sum: 1 } } }
+        ]) : [];
+        const studentCountMap = {};
+        studentCounts.forEach(sc => {
+            studentCountMap[sc._id.toString()] = sc.count;
+        });
+
+        // 6. Group assignments by teacher and build response
+        const teacherMap = new Map();
+
+        assignments.forEach(assignment => {
+            // ✅ FIX: Safely access populated fields - skip if null
+            const teacher = assignment.teacher_id;
+            const cls = assignment.class_id;
+            const subject = assignment.subject_id;
+
+            // Skip this assignment if any required reference is null
+            if (!teacher || !cls || !subject) {
+                console.log(`[ADMIN CA PROGRESS] Skipping assignment ${assignment._id}: missing teacher/class/subject reference`);
+                return;
+            }
+
+            const teacherId = teacher._id.toString();
+            const classId = cls._id.toString();
+            const subjectId = subject._id.toString();
+
+            const caKey = `${teacherId}::${classId}::${subjectId}`;
+            const studentsWithCA = caMap[caKey] ? caMap[caKey].size : 0;
+            const totalStudentsInClass = studentCountMap[classId] || 0;
+            const hasCA = studentsWithCA > 0;
+
+            if (!teacherMap.has(teacherId)) {
+                teacherMap.set(teacherId, {
+                    teacherId: teacher._id,
+                    teacherName: `${teacher.firstName || ''} ${teacher.lastName || ''}`.trim(),
+                    firstName: teacher.firstName || '',
+                    lastName: teacher.lastName || '',
+                    email: teacher.email || '',
+                    username: teacher.username || '',
+                    phone: teacher.phone || '',
+                    totalAssignments: 0,
+                    filledAssignments: 0,
+                    subjects: []
+                });
+            }
+
+            const teacherData = teacherMap.get(teacherId);
+            teacherData.totalAssignments++;
+            if (hasCA) teacherData.filledAssignments++;
+
+            teacherData.subjects.push({
+                assignmentId: assignment._id,
+                classId: cls._id,
+                className: cls.name || 'Unknown',
+                classLevel: cls.level || '',
+                classSection: cls.section || '',
+                subjectId: subject._id,
+                subjectName: subject.name || 'Unknown',
+                subjectCode: subject.code || '',
+                hasCA: hasCA,
+                studentsWithCA: studentsWithCA,
+                totalStudentsInClass: totalStudentsInClass,
+                caPercentage: totalStudentsInClass > 0 
+                    ? Math.round((studentsWithCA / totalStudentsInClass) * 100) 
+                    : 0
+            });
+        });
+
+        // 7. Calculate completion percentages
+        const teachers = Array.from(teacherMap.values()).map(teacher => ({
+            ...teacher,
+            completionPercentage: teacher.totalAssignments > 0
+                ? Math.round((teacher.filledAssignments / teacher.totalAssignments) * 100)
+                : 0
+        }));
+
+        // 8. Calculate summary
+        const totalTeachers = teachers.length;
+        const teachersWithCA = teachers.filter(t => t.filledAssignments > 0).length;
+        const totalAssignments = assignments.length;
+        const validAssignments = assignments.filter(a => a.teacher_id != null && a.class_id != null && a.subject_id != null);
+        const assignmentsWithCA = validAssignments.filter(a => {
+            const key = `${a.teacher_id._id}::${a.class_id._id}::${a.subject_id._id}`;
+            return caMap[key] && caMap[key].size > 0;
+        }).length;
+        const completionPercentage = totalAssignments > 0
+            ? Math.round((assignmentsWithCA / totalAssignments) * 100)
+            : 0;
+
+        // 9. Sort teachers: those with incomplete CA first, then by name
+        teachers.sort((a, b) => {
+            // Incomplete first
+            if (a.completionPercentage < 100 && b.completionPercentage === 100) return -1;
+            if (a.completionPercentage === 100 && b.completionPercentage < 100) return 1;
+            // Then by percentage ascending (least complete first)
+            if (a.completionPercentage !== b.completionPercentage) {
+                return a.completionPercentage - b.completionPercentage;
+            }
+            // Then by name
+            return a.teacherName.localeCompare(b.teacherName);
+        });
+
+        console.log(`[ADMIN CA TEACHER PROGRESS] Term: ${term?.name}, Session: ${session?.name}, Teachers: ${totalTeachers}, Completion: ${completionPercentage}%`);
+
+        res.json({
+            success: true,
+            data: {
+                summary: {
+                    totalTeachers,
+                    teachersWithCA,
+                    teachersWithoutCA: totalTeachers - teachersWithCA,
+                    totalAssignments: validAssignments.length,
+                    assignmentsWithCA,
+                    assignmentsWithoutCA: validAssignments.length - assignmentsWithCA,
+                    completionPercentage
+                },
+                termInfo: term ? {
+                    id: term._id,
+                    name: term.name,
+                    status: term.status
+                } : null,
+                sessionInfo: session ? {
+                    id: session._id,
+                    name: session.name
+                } : null,
+                teachers
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN CA TEACHER PROGRESS] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
 
 // DELETE - Delete draft CA (teacher's own only)
 app.delete('/teacher/ca/:id', authenticateToken, async (req, res) => {
@@ -10318,6 +12273,8 @@ app.get('/report-cards/class/:classId', authenticateToken, async (req, res) => {
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
+
+
 // ===================================================================
 // *** INITIALIZE GRADING DATA ***
 // ===================================================================
