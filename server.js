@@ -10232,9 +10232,9 @@ const lastLoadedAt = caData ? caData.latestTime : null;
     hasCA: hasCA,
     studentsWithCA: studentsWithCA,
     totalStudentsInClass: totalStudentsInClass,
-    caPercentage: totalStudentsInClass > 0 
-        ? Math.round((studentsWithCA / totalStudentsInClass) * 100) 
-        : 0,
+   caPercentage: totalStudentsInClass > 0 
+    ? Math.min(Math.round((studentsWithCA / totalStudentsInClass) * 100), 100) 
+    : 0,
     lastLoadedAt: lastLoadedAt
 });
         });
