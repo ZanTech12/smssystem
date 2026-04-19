@@ -2103,12 +2103,48 @@ app.put('/students/:id', authenticateToken, async (req, res) => {
 
 app.delete('/students/:id', authenticateToken, async (req, res) => {
     try {
+<<<<<<< HEAD
         const student = await Student.findByIdAndDelete(req.params.id);
         if (student && student.classId) {
             await Class.findByIdAndUpdate(student.classId, { $pull: { students: student._id } });
         }
         res.json({ success: true, message: 'Student deleted successfully' });
     } catch (error) {
+=======
+        // ✅ STEP 1: Find student FIRST (don't delete yet)
+        const student = await Student.findById(req.params.id);
+        
+        if (!student) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Student not found' 
+            });
+        }
+
+        // ✅ STEP 2: Delete ALL related records BEFORE deleting student
+        await Promise.all([
+            ContinuousAssessment.deleteMany({ studentId: student._id }),
+            TeacherComment.deleteMany({ studentId: student._id }),
+            ClassTeacherComment.deleteMany({ student_id: student._id }),
+            PrincipalComment.deleteMany({ studentId: student._id }),
+            Attendance.deleteMany({ student_id: student._id })
+        ]);
+
+        // ✅ STEP 3: Remove student from class
+        if (student.classId) {
+            await Class.findByIdAndUpdate(student.classId, { $pull: { students: student._id } });
+        }
+
+        // ✅ STEP 4: NOW delete the student
+        await Student.findByIdAndDelete(req.params.id);
+
+        res.json({ 
+            success: true, 
+            message: 'Student deleted successfully' 
+        });
+    } catch (error) {
+        console.error('[DELETE STUDENT] Error:', error);
+>>>>>>> bfb8e94 (Remove node_modules from repository)
         res.status(500).json({ success: false, message: error.message });
     }
 });
@@ -2164,6 +2200,32 @@ app.delete('/students/:studentId/test-results/:testId', authenticateToken, async
     }
 });
 
+<<<<<<< HEAD
+=======
+// ⚠️ TEMPORARY - Remove after running once
+app.post('/admin/cleanup-orphaned-ca', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const students = await Student.find({}, '_id');
+        const studentIds = students.map(s => s._id);
+
+        const result = await ContinuousAssessment.deleteMany({
+            studentId: { $nin: studentIds }
+        });
+
+        res.json({
+            success: true,
+            message: `Deleted ${result.deletedCount} orphaned CA records`
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+>>>>>>> bfb8e94 (Remove node_modules from repository)
 // ===================================================================
 // *** TEACHER ASSIGNMENT ROUTES ***
 // ===================================================================
@@ -10133,6 +10195,7 @@ app.get('/admin/ca/teacher-progress', authenticateToken, async (req, res) => {
         }
 
         // 3. Get CA entries for this term/session
+
         const caQuery = {
             termId: term._id,
             sessionId: session._id
@@ -10150,6 +10213,35 @@ app.get('/admin/ca/teacher-progress', authenticateToken, async (req, res) => {
             }
             caMap[key].add(ca.studentId.toString());
         });
+
+        // 3. Get all valid student IDs in the system
+const validStudents = await Student.find({}, '_id').select('_id');
+const validStudentIds = new Set(validStudents.map(s => s._id.toString()));
+
+// 4. Get CA entries for this term/session
+const caQuery = {
+    termId: term._id,
+    sessionId: session._id
+};
+
+const caEntries = await ContinuousAssessment.find(caQuery)
+    .select('teacherId classId subjectId studentId');
+
+// 5. Build CA lookup map - ONLY count CA for existing students
+const caMap = {};
+caEntries.forEach(ca => {
+    // Skip CA entries for deleted students
+    if (!validStudentIds.has(ca.studentId.toString())) {
+        return;
+    }
+    
+    const key = `${ca.teacherId}::${ca.classId}::${ca.subjectId}`;
+    if (!caMap[key]) {
+        caMap[key] = new Set();
+    }
+    caMap[key].add(ca.studentId.toString());
+});
+
 
         // 5. Get student counts per class for context
         const classIds = [...new Set(
