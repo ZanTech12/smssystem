@@ -2103,73 +2103,12 @@ app.put('/students/:id', authenticateToken, async (req, res) => {
 
 app.delete('/students/:id', authenticateToken, async (req, res) => {
     try {
-        const student = await Student.findById(req.params.id);
-        if (!student) {
-            return res.status(404).json({ success: false, message: 'Student not found' });
-        }
-
-        // 1. Delete ALL related records using the student's ID
-        await Promise.all([
-            ContinuousAssessment.deleteMany({ studentId: student._id }),
-            TeacherComment.deleteMany({ studentId: student._id }),
-            ClassTeacherComment.deleteMany({ student_id: student._id }),
-            PrincipalComment.deleteMany({ studentId: student._id }),
-            Attendance.deleteMany({ student_id: student._id })
-        ]);
-
-        // 2. Remove student from their class
-        if (student.classId) {
+        const student = await Student.findByIdAndDelete(req.params.id);
+        if (student && student.classId) {
             await Class.findByIdAndUpdate(student.classId, { $pull: { students: student._id } });
         }
-
-        // 3. Delete the student
-        await Student.findByIdAndDelete(req.params.id);
-
-        res.json({ 
-            success: true, 
-            message: 'Student and all related CA/comments/attendance deleted successfully' 
-        });
+        res.json({ success: true, message: 'Student deleted successfully' });
     } catch (error) {
-        console.error('[DELETE STUDENT] Error:', error);
-        res.status(500).json({ success: false, message: error.message });
-    }
-});
-
-app.post('/admin/cleanup-orphaned-ca', authenticateToken, async (req, res) => {
-    try {
-        if (req.user.role !== 'admin') {
-            return res.status(403).json({ success: false, message: 'Access denied.' });
-        }
-
-        const students = await Student.find({}, '_id');
-        const studentIds = students.map(s => s._id);
-
-        // Delete orphaned records from ALL related tables
-        const [caResult, teacherCommentResult, classTeacherCommentResult, principalCommentResult, attendanceResult] = await Promise.all([
-            ContinuousAssessment.deleteMany({ studentId: { $nin: studentIds } }),
-            TeacherComment.deleteMany({ studentId: { $nin: studentIds } }),
-            ClassTeacherComment.deleteMany({ student_id: { $nin: studentIds } }),
-            PrincipalComment.deleteMany({ studentId: { $nin: studentIds } }),
-            Attendance.deleteMany({ student_id: { $nin: studentIds } })
-        ]);
-
-        const totalDeleted = caResult.deletedCount + teacherCommentResult.deletedCount + 
-                             classTeacherCommentResult.deletedCount + principalCommentResult.deletedCount + 
-                             attendanceResult.deletedCount;
-
-        res.json({
-            success: true,
-            message: `Deep cleanup complete. Deleted ${totalDeleted} orphaned records in total.`,
-            data: {
-                orphanedCA: caResult.deletedCount,
-                orphanedTeacherComments: teacherCommentResult.deletedCount,
-                orphanedClassTeacherComments: classTeacherCommentResult.deletedCount,
-                orphanedPrincipalComments: principalCommentResult.deletedCount,
-                orphanedAttendance: attendanceResult.deletedCount
-            }
-        });
-    } catch (error) {
-        console.error('[CLEANUP ORPHANED] Error:', error);
         res.status(500).json({ success: false, message: error.message });
     }
 });
@@ -10124,9 +10063,6 @@ const validateObjectId = (req, res, next) => {
 
 // GET /admin/ca/teacher-progress
 // Returns CA completion status for all teachers and their assigned subjects
-// ===================================================================
-// *** ADMIN CA TEACHER PROGRESS ROUTE (CLEAN VERSION FOR FRONTEND)** 
-// ===================================================================
 app.get('/admin/ca/teacher-progress', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
@@ -10139,26 +10075,41 @@ app.get('/admin/ca/teacher-progress', authenticateToken, async (req, res) => {
         const { termId, sessionId, classId } = req.query;
 
         // 1. Get active term/session if not specified
-        let term = termId ? await Term.findById(termId) : await Term.findOne({ status: 'active', isActive: true });
-        if (!term) term = await Term.findOne({ isActive: true }).sort({ startDate: -1 });
+        let term, session;
 
-        let session = sessionId ? await Session.findById(sessionId) : null;
-        if (!session && term) session = term.session ? await Session.findById(term.session) : null;
-        if (!session) session = await Session.findOne({ isActive: true }).sort({ name: -1 });
+        if (termId) {
+            term = await Term.findById(termId);
+        }
+        if (!term) {
+            term = await Term.findOne({ status: 'active', isActive: true });
+        }
+        if (!term) {
+            term = await Term.findOne({ isActive: true }).sort({ startDate: -1 });
+        }
 
-        if (!term || !session) {
+        if (sessionId) {
+            session = await Session.findById(sessionId);
+        }
+        if (!session && term) {
+            session = term.session ? await Session.findById(term.session) : null;
+        }
+        if (!session) {
+            session = await Session.findOne({ isActive: true }).sort({ name: -1 });
+        }
+
+        if (!session) {
             return res.status(400).json({ 
                 success: false, 
-                message: 'No active term or session found in the system.' 
+                message: 'No session found. Please create a session first.' 
             });
         }
 
-        // 2. Build query for teacher assignments
+        // 2. Get all active teacher assignments
         const assignmentQuery = { isActive: true };
         if (classId) assignmentQuery.class_id = classId;
 
         const assignments = await TeacherAssignment.find(assignmentQuery)
-            .populate('teacher_id', 'firstName lastName email username')
+            .populate('teacher_id', 'firstName lastName email username phone')
             .populate('class_id', 'name level section')
             .populate('subject_id', 'name code')
             .sort({ 'teacher_id.firstName': 1, 'teacher_id.lastName': 1 });
@@ -10167,58 +10118,88 @@ app.get('/admin/ca/teacher-progress', authenticateToken, async (req, res) => {
             return res.json({
                 success: true,
                 data: {
-                    summary: { totalTeachers: 0, teachersWithCA: 0, teachersWithoutCA: 0, totalAssignments: 0, assignmentsWithCA: 0, completionPercentage: 0 },
-                    termInfo: { id: term._id, name: term.name, status: term.status },
-                    sessionInfo: { id: session._id, name: session.name },
+                    summary: {
+                        totalTeachers: 0,
+                        teachersWithCA: 0,
+                        totalAssignments: 0,
+                        assignmentsWithCA: 0,
+                        completionPercentage: 0
+                    },
+                    termInfo: null,
+                    sessionInfo: null,
                     teachers: []
                 }
             });
         }
 
-        // 3. Get total CA entries for this term/session ONCE for performance
-        const caEntries = await ContinuousAssessment.find({
+        // 3. Get CA entries for this term/session
+        const caQuery = {
             termId: term._id,
             sessionId: session._id
-        }).select('teacherId classId subjectId studentId');
+        };
 
-        // Build CA lookup map: "teacherId::classId::subjectId" -> unique student IDs
-        const caMap = {};
-        caEntries.forEach(ca => {
-            if (ca.teacherId && ca.classId && ca.subjectId && ca.studentId) {
-                const key = `${ca.teacherId}::${ca.classId}::${ca.subjectId}`;
-                if (!caMap[key]) caMap[key] = new Set();
-                caMap[key].add(ca.studentId.toString());
-            }
-        });
+        const caEntries = await ContinuousAssessment.find(caQuery)
+    .select('teacherId classId subjectId studentId createdAt updatedAt');
+       // 4. Build CA lookup map: "teacherId::classId::subjectId" -> { students, latestTime }
+const caMap = {};
+caEntries.forEach(ca => {
+    const key = `${ca.teacherId}::${ca.classId}::${ca.subjectId}`;
+    if (!caMap[key]) {
+        caMap[key] = {
+            students: new Set(),
+            latestTime: null
+        };
+    }
+    caMap[key].students.add(ca.studentId.toString());
+    
+    // Track the latest timestamp for this teacher/class/subject combination
+    const entryTime = ca.updatedAt || ca.createdAt;
+    if (entryTime && (!caMap[key].latestTime || new Date(entryTime) > new Date(caMap[key].latestTime))) {
+        caMap[key].latestTime = entryTime;
+    }
+});
 
-        // 4. Get total students per class for context
-        const classIds = [...new Set(assignments.map(a => a.class_id?._id.toString()).filter(Boolean))];
+        // 5. Get student counts per class for context
+        const classIds = [...new Set(
+            assignments
+                .map(a => a.class_id)
+                .filter(c => c != null)  // ✅ FIX: Filter out nulls
+                .map(c => c._id.toString())
+        )];
         const studentCounts = classIds.length > 0 ? await Student.aggregate([
             { $match: { classId: { $in: classIds.map(id => new mongoose.Types.ObjectId(id)) } } },
             { $group: { _id: '$classId', count: { $sum: 1 } } }
         ]) : [];
-        
         const studentCountMap = {};
-        studentCounts.forEach(sc => { studentCountMap[sc._id.toString()] = sc.count; });
+        studentCounts.forEach(sc => {
+            studentCountMap[sc._id.toString()] = sc.count;
+        });
 
-        // 5. Group assignments by teacher (Skipping broken assignments safely)
+        // 6. Group assignments by teacher and build response
         const teacherMap = new Map();
 
         assignments.forEach(assignment => {
+            // ✅ FIX: Safely access populated fields - skip if null
             const teacher = assignment.teacher_id;
             const cls = assignment.class_id;
             const subject = assignment.subject_id;
 
-            // Skip if data is corrupted
-            if (!teacher || !cls || !subject) return;
+            // Skip this assignment if any required reference is null
+            if (!teacher || !cls || !subject) {
+                console.log(`[ADMIN CA PROGRESS] Skipping assignment ${assignment._id}: missing teacher/class/subject reference`);
+                return;
+            }
 
             const teacherId = teacher._id.toString();
-            const classIdStr = cls._id.toString();
-            const subjectIdStr = subject._id.toString();
-            const caKey = `${teacherId}::${classIdStr}::${subjectIdStr}`;
-            
-            const studentsWithCA = caMap[caKey] ? caMap[caKey].size : 0;
-            const totalStudentsInClass = studentCountMap[classIdStr] || 0;
+            const classId = cls._id.toString();
+            const subjectId = subject._id.toString();
+
+            const caKey = `${teacherId}::${classId}::${subjectId}`;
+const caData = caMap[caKey];
+const studentsWithCA = caData ? caData.students.size : 0;
+const totalStudentsInClass = studentCountMap[classId] || 0;
+const hasCA = studentsWithCA > 0;
+const lastLoadedAt = caData ? caData.latestTime : null;
 
             if (!teacherMap.has(teacherId)) {
                 teacherMap.set(teacherId, {
@@ -10228,6 +10209,7 @@ app.get('/admin/ca/teacher-progress', authenticateToken, async (req, res) => {
                     lastName: teacher.lastName || '',
                     email: teacher.email || '',
                     username: teacher.username || '',
+                    phone: teacher.phone || '',
                     totalAssignments: 0,
                     filledAssignments: 0,
                     subjects: []
@@ -10236,27 +10218,28 @@ app.get('/admin/ca/teacher-progress', authenticateToken, async (req, res) => {
 
             const teacherData = teacherMap.get(teacherId);
             teacherData.totalAssignments++;
-            if (studentsWithCA > 0) teacherData.filledAssignments++;
+            if (hasCA) teacherData.filledAssignments++;
 
-            teacherData.subjects.push({
-                assignmentId: assignment._id,
-                classId: cls._id,
-                className: cls.name || 'Unknown',
-                classLevel: cls.level || '',
-                classSection: cls.section || '',
-                subjectId: subject._id,
-                subjectName: subject.name || 'Unknown',
-                subjectCode: subject.code || '',
-                hasCA: studentsWithCA > 0,
-                studentsWithCA: studentsWithCA,
-                totalStudentsInClass: totalStudentsInClass,
-                caPercentage: totalStudentsInClass > 0 
-                    ? Math.round((studentsWithCA / totalStudentsInClass) * 100) 
-                    : 0
-            });
+         teacherData.subjects.push({
+    assignmentId: assignment._id,
+    classId: cls._id,
+    className: cls.name || 'Unknown',
+    classLevel: cls.level || '',
+    classSection: cls.section || '',
+    subjectId: subject._id,
+    subjectName: subject.name || 'Unknown',
+    subjectCode: subject.code || '',
+    hasCA: hasCA,
+    studentsWithCA: studentsWithCA,
+    totalStudentsInClass: totalStudentsInClass,
+    caPercentage: totalStudentsInClass > 0 
+        ? Math.round((studentsWithCA / totalStudentsInClass) * 100) 
+        : 0,
+    lastLoadedAt: lastLoadedAt
+});
         });
 
-        // 6. Format teachers and calculate percentages
+        // 7. Calculate completion percentages
         const teachers = Array.from(teacherMap.values()).map(teacher => ({
             ...teacher,
             completionPercentage: teacher.totalAssignments > 0
@@ -10264,37 +10247,55 @@ app.get('/admin/ca/teacher-progress', authenticateToken, async (req, res) => {
                 : 0
         }));
 
-        // 7. Sort: Incomplete first, then by lowest percentage
+        // 8. Calculate summary
+        const totalTeachers = teachers.length;
+        const teachersWithCA = teachers.filter(t => t.filledAssignments > 0).length;
+        const totalAssignments = assignments.length;
+        const validAssignments = assignments.filter(a => a.teacher_id != null && a.class_id != null && a.subject_id != null);
+       const assignmentsWithCA = validAssignments.filter(a => {
+    const key = `${a.teacher_id._id}::${a.class_id._id}::${a.subject_id._id}`;
+    return caMap[key] && caMap[key].students.size > 0;
+}).length;
+        const completionPercentage = totalAssignments > 0
+            ? Math.round((assignmentsWithCA / totalAssignments) * 100)
+            : 0;
+
+        // 9. Sort teachers: those with incomplete CA first, then by name
         teachers.sort((a, b) => {
+            // Incomplete first
             if (a.completionPercentage < 100 && b.completionPercentage === 100) return -1;
             if (a.completionPercentage === 100 && b.completionPercentage < 100) return 1;
-            if (a.completionPercentage !== b.completionPercentage) return a.completionPercentage - b.completionPercentage;
+            // Then by percentage ascending (least complete first)
+            if (a.completionPercentage !== b.completionPercentage) {
+                return a.completionPercentage - b.completionPercentage;
+            }
+            // Then by name
             return a.teacherName.localeCompare(b.teacherName);
         });
 
-        // 8. Calculate final summary
-        const validAssignments = assignments.filter(a => a.teacher_id && a.class_id && a.subject_id);
-        const assignmentsWithCA = validAssignments.filter(a => {
-            const key = `${a.teacher_id._id}::${a.class_id._id}::${a.subject_id._id}`;
-            return caMap[key] && caMap[key].size > 0;
-        }).length;
-
-        const totalAssignments = validAssignments.length;
-        const completionPercentage = totalAssignments > 0 ? Math.round((assignmentsWithCA / totalAssignments) * 100) : 0;
+        console.log(`[ADMIN CA TEACHER PROGRESS] Term: ${term?.name}, Session: ${session?.name}, Teachers: ${totalTeachers}, Completion: ${completionPercentage}%`);
 
         res.json({
             success: true,
             data: {
                 summary: {
-                    totalTeachers: teachers.length,
-                    teachersWithCA: teachers.filter(t => t.filledAssignments > 0).length,
-                    teachersWithoutCA: teachers.filter(t => t.filledAssignments === 0).length,
-                    totalAssignments,
+                    totalTeachers,
+                    teachersWithCA,
+                    teachersWithoutCA: totalTeachers - teachersWithCA,
+                    totalAssignments: validAssignments.length,
                     assignmentsWithCA,
+                    assignmentsWithoutCA: validAssignments.length - assignmentsWithCA,
                     completionPercentage
                 },
-                termInfo: { id: term._id, name: term.name, status: term.status },
-                sessionInfo: { id: session._id, name: session.name },
+                termInfo: term ? {
+                    id: term._id,
+                    name: term.name,
+                    status: term.status
+                } : null,
+                sessionInfo: session ? {
+                    id: session._id,
+                    name: session.name
+                } : null,
                 teachers
             }
         });
@@ -12330,70 +12331,6 @@ const initializeGradingData = async () => {
 // 11. Initialize Data and Start Server
 const initializeData = async () => {
     try {
-        // ==========================================
-        // 1. SMART AUTO-CLEANUP ON STARTUP
-        // ==========================================
-        try {
-            const totalStudents = await Student.countDocuments();
-            const totalCA = await ContinuousAssessment.countDocuments();
-
-            console.log(`[SYSTEM CHECK] Students: ${totalStudents}, CA Records: ${totalCA}`);
-
-            if (totalCA > totalStudents) {
-                console.log(`[AUTO-CLEANUP] Mismatch detected! Finding duplicates...`);
-
-                // Group CA records by student to find who has more than 1
-                const groupedCA = await ContinuousAssessment.aggregate([
-                    {
-                        $group: {
-                            _id: '$studentId',
-                            count: { $sum: 1 },
-                            ids: { $push: '$_id' },
-                            createdAts: { $push: '$createdAt' }
-                        }
-                    },
-                    {
-                        $match: { count: { $gt: 1 } }
-                    }
-                ]);
-
-                let deletedCount = 0;
-
-                for (const group of groupedCA) {
-                    const student = await Student.findById(group._id).select('firstName lastName admissionNumber');
-                    const studentName = student ? `${student.firstName} ${student.lastName} (${student.admissionNumber})` : 'Unknown Student';
-                    
-                    // Find the oldest record to delete (keep the newest one)
-                    let oldestIndex = 0;
-                    group.createdAts.forEach((date, index) => {
-                        if (date < group.createdAts[oldestIndex]) {
-                            oldestIndex = index;
-                        }
-                    });
-
-                    const idToDelete = group.ids[oldestIndex];
-                    await ContinuousAssessment.findByIdAndDelete(idToDelete);
-                    deletedCount++;
-
-                    console.log(`[AUTO-CLEANUP] Deleted duplicate CA for ${studentName}`);
-                }
-
-                if (deletedCount > 0) {
-                    const newTotalCA = await ContinuousAssessment.countDocuments();
-                    console.log(`✅ AUTO-CLEANUP SUCCESS: Removed ${deletedCount} duplicate(s). CA count is now ${newTotalCA}`);
-                } else {
-                    console.log(`[AUTO-CLEANUP] No duplicates found. Difference might be from multiple subjects per student.`);
-                }
-            } else {
-                console.log(`[AUTO-CLEANUP] CA records match students. No cleanup needed.`);
-            }
-        } catch (cleanupError) {
-            console.error('Auto-cleanup failed:', cleanupError.message);
-        }
-
-        // ==========================================
-        // 2. CREATE DEFAULT ADMIN
-        // ==========================================
         const adminExists = await Admin.findOne({ username: 'kerondadmin' });
         if (!adminExists) {
             const hashedPassword = await bcrypt.hash('500505@Datforte', 10);
@@ -12402,9 +12339,6 @@ const initializeData = async () => {
             console.log('Default admin created');
         }
 
-        // ==========================================
-        // 3. CREATE DEFAULT SUBJECTS
-        // ==========================================
         const subjectsExist = await Subject.findOne();
         if (!subjectsExist) {
             const subjects = [
