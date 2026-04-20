@@ -73,7 +73,11 @@ const teacherSchema = new mongoose.Schema({
     address: String,
     qualification: String,
     experience: { type: Number, default: 0 },
-    subjects: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Subject' }]
+    subjects: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Subject' }],
+    // ── Last Login Tracking ──
+    lastLogin: { type: Date, default: null },
+    lastLoginIP: { type: String, default: '' },
+    lastLoginDevice: { type: String, default: '' }
 });
 
 // ===================================================================
@@ -215,6 +219,8 @@ const studentSchema = new mongoose.Schema({
     admissionNumber: { type: String, unique: true, index: true }, 
     classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class' },
     gender: { type: String, enum: ['Male', 'Female', 'Other'] },
+    owingFees: { type: Boolean, default: false },
+    feesAccessGranted: { type: Boolean, default: false },
     testResults: [{
         testId: String,
         score: Number,
@@ -796,6 +802,16 @@ app.post('/login', async (req, res) => {
         } else if (role === 'teacher') {
             user = await Teacher.findOne({ username: credentials.username });
             if (user && await bcrypt.compare(credentials.password, user.password)) {
+
+                // ✅ TRACK LAST LOGIN — add these 3 lines
+                const loginIP = req.ip || req.headers['x-forwarded-for'] || '';
+                const loginDevice = req.headers['user-agent'] || '';
+                await Teacher.findByIdAndUpdate(user._id, {
+                    lastLogin: new Date(),
+                    lastLoginIP: loginIP,
+                    lastLoginDevice: loginDevice
+                });
+
                 const token = jwt.sign({ id: user._id, role: 'teacher' }, process.env.JWT_SECRET, { expiresIn: '24h' });
                 return res.json({ success: true, token, user: { _id: user._id, firstName: user.firstName, lastName: user.lastName, username: user.username, role: 'teacher' } });
             }
@@ -843,6 +859,16 @@ app.post('/login/teacher', async (req, res) => {
                 message: 'Invalid credentials.'
             });
         }
+
+        // ✅ CRITICAL: Update last login fields BEFORE sending response
+        const loginIP = req.ip || req.headers['x-forwarded-for'] || '';
+        const loginDevice = req.headers['user-agent'] || '';
+
+        await Teacher.findByIdAndUpdate(teacher._id, {
+            lastLogin: new Date(),
+            lastLoginIP: loginIP,
+            lastLoginDevice: loginDevice
+        });
 
         const payload = {
             id: teacher._id,
@@ -901,6 +927,20 @@ app.post('/login/student', async (req, res) => {
                 message: 'Invalid credentials.'
             });
         }
+
+        // ===================================================================
+        // *** FEES ACCESS CHECK ***
+        // ===================================================================
+        if (student.owingFees && !student.feesAccessGranted) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Please contact the school administration regarding your outstanding fees.',
+                code: 'FEES_BLOCKED'
+            });
+        }
+        // ===================================================================
+        // *** END OF FEES ACCESS CHECK ***
+        // ===================================================================
 
         const payload = {
             id: student._id,
@@ -1058,6 +1098,63 @@ app.get('/dashboard/stats', authenticateToken, async (req, res) => {
             success: false,
             message: 'Internal server error',
             error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** LAST TEACHER LOGINS ENDPOINT ***
+// ===================================================================
+// ===================================================================
+// *** LAST TEACHER LOGINS ENDPOINT ***
+// ===================================================================
+app.get('/dashboard/teacher-logins', authenticateToken, async (req, res) => {
+    try {
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied.' 
+            });
+        }
+
+        // ✅ FIX: Handle both cases - field might not exist yet on old documents
+        const teachers = await Teacher.find({
+            $or: [
+                { lastLogin: { $ne: null } },
+                { lastLogin: { $exists: true } }
+            ]
+        })
+            .select('firstName lastName email lastLogin lastLoginIP lastLoginDevice')
+            .sort({ lastLogin: -1 })
+            .limit(10)
+            .lean();
+
+        const formattedLogins = teachers
+            .filter(t => t.lastLogin != null) // Extra safety filter
+            .map(teacher => ({
+                _id: teacher._id,
+                name: `${teacher.firstName} ${teacher.lastName}`,
+                firstName: teacher.firstName,
+                lastName: teacher.lastName,
+                email: teacher.email,
+                lastLogin: teacher.lastLogin,
+                device: teacher.lastLoginDevice || '',
+                ip: teacher.lastLoginIP || ''
+            }));
+
+        console.log(`[TEACHER LOGINS] Fetched ${formattedLogins.length} recent teacher logins`);
+
+        res.json({
+            success: true,
+            data: formattedLogins
+        });
+
+    } catch (error) {
+        console.error('[TEACHER LOGINS] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
         });
     }
 });
@@ -3922,6 +4019,50 @@ app.post('/student/tests/:id/submit', authenticateToken, async (req, res) => {
         });
     }
 });
+
+// ===================================================================
+// *** FEES ACCESS TOGGLE ROUTES ***
+// ===================================================================
+
+// GET - Get fees status summary for all students
+app.get('/students/fees-summary', authenticateToken, async (req, res) => {
+    try {
+        const summary = await Student.aggregate([
+            {
+                $group: {
+                    _id: null,
+                    totalStudents: { $sum: 1 },
+                    owingFees: { $sum: { $cond: [{ $eq: ['$owingFees', true] }, 1, 0] } },
+                    feesCleared: { $sum: { $cond: [{ $eq: ['$owingFees', false] }, 1, 0] } },
+                    accessGranted: { $sum: { $cond: [{ $eq: ['$feesAccessGranted', true] }, 1, 0] } },
+                    accessBlocked: { $sum: { $cond: [{ $and: [{ $eq: ['$owingFees', true] }, { $eq: ['$feesAccessGranted', false] }] }, 1, 0] } }
+                }
+            }
+        ]);
+
+        res.json({
+            success: true,
+            data: summary.length > 0 ? summary[0] : {
+                totalStudents: 0,
+                owingFees: 0,
+                feesCleared: 0,
+                accessGranted: 0,
+                accessBlocked: 0
+            }
+        });
+    } catch (error) {
+        console.error('[FEES SUMMARY] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// ===================================================================
+// *** END OF FEES ACCESS TOGGLE ROUTES ***
+// ===================================================================
 
 app.get('/student/test-results', authenticateToken, async (req, res) => {
     try {
@@ -12328,9 +12469,36 @@ const initializeGradingData = async () => {
     }
 };
 
+// ===================================================================
+// *** MIGRATION: Add lastLogin fields to existing Teacher documents ***
+// ===================================================================
+const migrateTeacherLoginFields = async () => {
+    try {
+        const result = await Teacher.updateMany(
+            { lastLogin: { $exists: false } },
+            { 
+                $set: { 
+                    lastLogin: null, 
+                    lastLoginIP: '', 
+                    lastLoginDevice: '' 
+                } 
+            }
+        );
+
+        if (result.modifiedCount > 0) {
+            console.log(`[MIGRATION] Added login fields to ${result.modifiedCount} existing teacher(s)`);
+        }
+    } catch (error) {
+        console.error('[MIGRATION] Error migrating teacher login fields:', error.message);
+    }
+};
+
 // 11. Initialize Data and Start Server
 const initializeData = async () => {
     try {
+        // ✅ Run migration FIRST before anything else
+        await migrateTeacherLoginFields();
+
         const adminExists = await Admin.findOne({ username: 'kerondadmin' });
         if (!adminExists) {
             const hashedPassword = await bcrypt.hash('500505@Datforte', 10);
@@ -12351,12 +12519,85 @@ const initializeData = async () => {
             console.log('Default subjects created');
         }
 
-        // Initialize grading data
         await initializeGradingData();
     } catch (error) {
         console.error('Error initializing data:', error);
     }
 };
+
+app.patch('/students/:id/toggle-fees-access', authenticateToken, async (req, res) => {
+    try {
+        if (!['admin'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const student = await Student.findById(req.params.id);
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found' });
+        }
+
+        student.feesAccessGranted = !student.feesAccessGranted;
+        await student.save();
+
+        console.log(`[FEES ACCESS] ${student.feesAccessGranted ? 'Granted' : 'Revoked'} fees access for: ${student.firstName} ${student.lastName} (${student.admissionNumber})`);
+
+        res.json({
+            success: true,
+            message: `Fees access ${student.feesAccessGranted ? 'granted' : 'revoked'} for ${student.firstName} ${student.lastName}`,
+            data: {
+                _id: student._id,
+                firstName: student.firstName,
+                lastName: student.lastName,
+                admissionNumber: student.admissionNumber,
+                owingFees: student.owingFees,
+                feesAccessGranted: student.feesAccessGranted
+            }
+        });
+    } catch (error) {
+        console.error('[FEES ACCESS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+app.patch('/students/:id/toggle-owing', authenticateToken, async (req, res) => {
+    try {
+        if (!['admin'].includes(req.user.role)) {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const student = await Student.findById(req.params.id);
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found' });
+        }
+
+        student.owingFees = !student.owingFees;
+        
+        if (!student.owingFees) {
+            student.feesAccessGranted = false;
+        }
+        
+        await student.save();
+
+        console.log(`[FEES STATUS] Student ${student.firstName} ${student.lastName} (${student.admissionNumber}) is now: ${student.owingFees ? 'OWING' : 'NOT OWING'}`);
+
+        res.json({
+            success: true,
+            message: `${student.firstName} ${student.lastName} marked as ${student.owingFees ? 'owing fees' : 'fees cleared'}`,
+            data: {
+                _id: student._id,
+                firstName: student.firstName,
+                lastName: student.lastName,
+                admissionNumber: student.admissionNumber,
+                owingFees: student.owingFees,
+                feesAccessGranted: student.feesAccessGranted
+            }
+        });
+    } catch (error) {
+        console.error('[FEES STATUS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
 
 // 404 handler
 app.use((req, res) => {
