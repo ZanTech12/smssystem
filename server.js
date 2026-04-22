@@ -18,7 +18,8 @@ const corsOptions = {
         'http://localhost:5500',
         'http://localhost:3000',
         'http://10.109.136.57:3000',
-        'http://localhost:5173'
+        'http://localhost:5173',
+        'https://datforteschools.com.ng'
     ],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-auth-token'],
