@@ -8,7 +8,7 @@ const path = require('path');
 const axios = require('axios');
 
 const app = express();
-const PORT = process.env.PORT || 5000;
+
 
 // CORS - handles OPTIONS automatically
 const corsOptions = {
@@ -38,6 +38,18 @@ app.use((req, res, next) => {
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+// ==========================================
+// 🛑 ADD THIS BLOCK TO STOP CORB
+// ==========================================
+// Forces API routes to ALWAYS return JSON, 
+// preventing express.static from sending HTML on errors!
+app.use(['/student', '/public'], (req, res, next) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    next();
+});
+// ==========================================
+
 // ✅ Serve frontend build
 app.use(express.static(path.join(__dirname, 'frontend', 'build')));
 
@@ -45,6 +57,7 @@ app.use(express.static(path.join(__dirname, 'frontend', 'build')));
 app.get('/', (req, res) =>
     res.json({ status: "SchoolCBT Backend is running successfully ✅" })
 );
+
 
 // ================= DATABASE =================
 mongoose.connect(process.env.MONGODB_URI, {})
@@ -914,16 +927,25 @@ app.post('/login/student', async (req, res) => {
     }
 
     try {
-        const student = await Student.findOne({ admissionNumber });
+        // ✅ CLEAN INPUTS
+        const cleanAdmissionNumber = admissionNumber.trim();
+        const cleanFirstName = firstName.trim();
+        const cleanLastName = lastName ? lastName.trim() : null;
+
+        // ✅ CASE-INSENSITIVE QUERY
+        const student = await Student.findOne({
+            admissionNumber: { $regex: `^${cleanAdmissionNumber}$`, $options: 'i' },
+            firstName: { $regex: `^${cleanFirstName}$`, $options: 'i' }
+        });
 
         if (!student) {
             return res.status(401).json({
                 success: false,
-                message: 'Invalid admission number.'
+                message: 'Invalid admission number or first name.'
             });
         }
 
-        if (student.firstName !== firstName || (lastName && student.lastName !== lastName)) {
+        if (cleanLastName && student.lastName && student.lastName.toLowerCase() !== cleanLastName.toLowerCase()) {
             return res.status(401).json({
                 success: false,
                 message: 'Invalid credentials.'
@@ -11843,6 +11865,43 @@ app.post('/teacher-comments/bulk/reapprove', authenticateToken, async (req, res)
     }
 });
 
+// Add these BEFORE your authenticated routes in backend
+
+// ===================================================================
+// *** PUBLIC ROUTES (No Auth Required) ***
+// ===================================================================
+
+// Public terms endpoint (for result checking page)
+app.get('/public/terms', async (req, res) => {
+    try {
+        const { sessionId, status } = req.query;
+        const query = { isActive: true };
+
+        if (sessionId) query.session = sessionId;
+        if (status) query.status = status;
+
+        const terms = await Term.find(query)
+            .populate('session', 'name')
+            .sort({ startDate: -1 });
+
+        res.json({ success: true, data: terms });
+    } catch (error) {
+        console.error('Error fetching terms:', error);
+        res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+});
+
+// Public sessions endpoint (for result checking page)
+app.get('/public/sessions', async (req, res) => {
+    try {
+        const sessions = await Session.find({ isActive: true }).sort({ name: -1 });
+        res.json({ success: true, data: sessions });
+    } catch (error) {
+        console.error('Error fetching sessions:', error);
+        res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+});
+
 // GET - Get students for comment entry (teacher's assigned class only)
 app.get('/teacher/comments/:classId/:subjectId/students', authenticateToken, async (req, res) => {
     try {
@@ -12170,6 +12229,7 @@ app.get('/report-cards/student/:studentId', authenticateToken, async (req, res) 
 });
 
 // Student check results (public-like endpoint with admission number and first name)
+// Student check results (public-like endpoint with admission number and first name)
 app.post('/student/check-results', async (req, res) => {
     try {
         const { admissionNumber, firstName, termId, sessionId } = req.body;
@@ -12181,15 +12241,65 @@ app.post('/student/check-results', async (req, res) => {
             });
         }
 
-        const student = await Student.findOne({ admissionNumber, firstName })
-            .populate('classId', 'name level section');
+        // ✅ CLEAN INPUTS - Trim whitespace and normalize
+        const cleanAdmissionNumber = admissionNumber.trim().toUpperCase();
+        const cleanFirstName = firstName.trim();
+
+        console.log(`[CHECK RESULTS] Looking for student: Admission="${cleanAdmissionNumber}", Name="${cleanFirstName}"`);
+
+        // ✅ IMPROVED QUERY - Case-insensitive firstName search
+        const student = await Student.findOne({
+            admissionNumber: { $regex: `^${cleanAdmissionNumber}$`, $options: 'i' },
+            firstName: { $regex: `^${cleanFirstName}$`, $options: 'i' }
+        }).populate('classId', 'name level section');
 
         if (!student) {
+            console.log(`[CHECK RESULTS] Student NOT found for: ${cleanAdmissionNumber} / ${cleanFirstName}`);
+            
+            // ✅ DEBUG: Try to find what's close
+            const byAdmissionOnly = await Student.findOne({
+                admissionNumber: { $regex: `^${cleanAdmissionNumber}$`, $options: 'i' }
+            }).select('firstName lastName admissionNumber');
+            
+            if (byAdmissionOnly) {
+                console.log(`[CHECK RESULTS] Found by admission only: "${byAdmissionOnly.firstName} ${byAdmissionOnly.lastName}"`);
+                return res.status(404).json({ 
+                    success: false, 
+                    message: `First name does not match. You entered "${cleanFirstName}". Please check and try again.`,
+                    debug: {
+                        admissionFound: true,
+                        storedFirstName: byAdmissionOnly.firstName
+                    }
+                });
+            }
+            
+            // Check if admission number exists at all
+            const admissionExists = await Student.findOne({
+                admissionNumber: { $regex: cleanAdmissionNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' }
+            }).select('admissionNumber');
+            
             return res.status(404).json({ 
                 success: false, 
                 message: 'Student not found. Please check your Admission Number and First Name.' 
             });
         }
+
+        console.log(`[CHECK RESULTS] Student FOUND: ${student.firstName} ${student.lastName} (${student.admissionNumber})`);
+
+        // ===================================================================
+        // *** FEES ACCESS CHECK ***
+        // ===================================================================
+        if (student.owingFees && !student.feesAccessGranted) {
+            console.log(`[CHECK RESULTS] FEES BLOCKED for: ${student.admissionNumber}`);
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Please contact the school administration regarding your outstanding fees.',
+                code: 'FEES_BLOCKED'
+            });
+        }
+        // ===================================================================
+        // *** END OF FEES ACCESS CHECK ***
+        // ===================================================================
 
         // Get active term/session if not specified
         let term = await Term.findOne({ status: 'active', isActive: true }).populate('session', 'name');
@@ -12199,14 +12309,23 @@ app.post('/student/check-results', async (req, res) => {
         }
 
         if (termId) {
-            term = await Term.findById(termId).populate('session', 'name');
+            const specifiedTerm = await Term.findById(termId).populate('session', 'name');
+            if (specifiedTerm) term = specifiedTerm;
         }
 
         if (!term) {
             return res.status(404).json({ success: false, message: 'No active term found' });
         }
 
-        const session = sessionId ? await Session.findById(sessionId) : term.session;
+        let session = term.session;
+        if (sessionId) {
+            const foundSession = await Session.findById(sessionId);
+            if (foundSession) session = foundSession;
+        }
+
+        if (!session) {
+            return res.status(404).json({ success: false, message: 'No valid session found.' });
+        }
 
         // Get approved assessments only
         const assessments = await ContinuousAssessment.find({
@@ -12225,37 +12344,82 @@ app.post('/student/check-results', async (req, res) => {
             sessionId: session._id
         });
 
+        // Get class teacher comment
+        let classTeacherComment = '';
+        if (student.classId && term.name && session.name) {
+            try {
+                const ctComment = await ClassTeacherComment.findOne({
+                    student_id: student._id,
+                    class_id: student.classId,
+                    term: term.name,
+                    session: session.name,
+                    isActive: true
+                });
+                if (ctComment) classTeacherComment = ctComment.comment;
+            } catch (err) {
+                // Silent fail
+            }
+        }
+
+        // Get attendance
+        let timesPresent = 0;
+        let timesOpen = 0;
+        try {
+            const attendance = await Attendance.findOne({
+                student_id: student._id,
+                term: term.name,
+                session: session.name
+            });
+            if (attendance) timesPresent = attendance.times_present || 0;
+            
+            const schoolOpenDays = await SchoolOpenDays.findOne({
+                term_id: term._id,
+                session_id: session._id
+            });
+            if (schoolOpenDays) timesOpen = schoolOpenDays.times_open || 0;
+        } catch (err) {
+            // Silent fail
+        }
+
         // Calculate statistics
         const totalScore = assessments.reduce((sum, a) => sum + a.totalScore, 0);
         const averageScore = assessments.length > 0 ? Math.round(totalScore / assessments.length * 100) / 100 : 0;
 
-        // Calculate position
-        const classStudents = await Student.find({ classId: student.classId });
-        const classStudentIds = classStudents.map(s => s._id);
+        // Calculate position in class
+        let position = 0;
+        let totalInClass = 0;
+        
+        if (student.classId) {
+            const classStudents = await Student.find({ classId: student.classId });
+            const classStudentIds = classStudents.map(s => s._id);
+            totalInClass = classStudents.length;
 
-        const allClassAssessments = await ContinuousAssessment.find({
-            studentId: { $in: classStudentIds },
-            termId: term._id,
-            sessionId: session._id,
-            status: 'approved'
-        });
+            const allClassAssessments = await ContinuousAssessment.find({
+                studentId: { $in: classStudentIds },
+                termId: term._id,
+                sessionId: session._id,
+                status: 'approved'
+            });
 
-        const studentAverages = {};
-        allClassAssessments.forEach(a => {
-            if (!studentAverages[a.studentId]) {
-                studentAverages[a.studentId] = { total: 0, count: 0 };
-            }
-            studentAverages[a.studentId].total += a.totalScore;
-            studentAverages[a.studentId].count++;
-        });
+            const studentAverages = {};
+            allClassAssessments.forEach(a => {
+                if (!studentAverages[a.studentId]) {
+                    studentAverages[a.studentId] = { total: 0, count: 0 };
+                }
+                studentAverages[a.studentId].total += a.totalScore;
+                studentAverages[a.studentId].count++;
+            });
 
-        const classAverages = Object.entries(studentAverages).map(([id, data]) => ({
-            studentId: id,
-            average: data.count > 0 ? data.total / data.count : 0
-        }));
+            const classAverages = Object.entries(studentAverages).map(([id, data]) => ({
+                studentId: id,
+                average: data.count > 0 ? data.total / data.count : 0
+            }));
 
-        classAverages.sort((a, b) => b.average - a.average);
-        const position = classAverages.findIndex(a => a.studentId.toString() === student._id.toString()) + 1;
+            classAverages.sort((a, b) => b.average - a.average);
+            position = classAverages.findIndex(a => a.studentId.toString() === student._id.toString()) + 1;
+        }
+
+        console.log(`[CHECK RESULTS] Returning results for ${student.firstName} ${student.lastName}`);
 
         res.json({
             success: true,
@@ -12268,12 +12432,14 @@ app.post('/student/check-results', async (req, res) => {
                     class: student.classId
                 },
                 term: {
+                    _id: term._id,
                     name: term.name,
                     startDate: term.startDate,
                     endDate: term.endDate,
                     nextTermBegins: term.nextTermBegins
                 },
                 session: {
+                    _id: session._id,
                     name: session.name
                 },
                 subjects: assessments.map(a => ({
@@ -12293,14 +12459,19 @@ app.post('/student/check-results', async (req, res) => {
                     totalScore,
                     averageScore,
                     position,
-                    totalInClass: classAverages.length
+                    totalInClass
+                },
+                attendance: {
+                    timesPresent,
+                    timesOpen,
+                    percentage: timesOpen > 0 ? Math.round((timesPresent / timesOpen) * 100) : 0
                 },
                 principalComment: principalComment ? principalComment.comment : '',
-                classTeacherComment: principalComment ? principalComment.classTeacherComment : ''
+                classTeacherComment: classTeacherComment
             }
         });
     } catch (error) {
-        console.error('Error checking student results:', error);
+        console.error('[CHECK RESULTS] Error:', error);
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 });
@@ -12601,25 +12772,36 @@ app.patch('/students/:id/toggle-owing', authenticateToken, async (req, res) => {
 });
 
 
-// 404 handler
-app.use((req, res) => {
-    res.status(404).json({
-        success: false,
-        message: `Route ${req.method} ${req.originalUrl} not found`
+// ... all your routes ...
+
+// ==========================================
+// 🛑 ADD THESE HANDLERS AT THE VERY BOTTOM
+// ==========================================
+
+// 1. Catch API 404s BEFORE express.static catches them
+app.use(['/student', '/public'], (req, res) => {
+    res.status(404).json({ 
+        success: false, 
+        message: `API Endpoint not found` 
     });
 });
 
-// Global error handler
+// 2. Catch all server crashes and force JSON
 app.use((err, req, res, next) => {
-    console.error('Global error handler:', err);
-    res.status(500).json({
-        success: false,
-        message: 'Internal server error',
-        error: process.env.NODE_ENV === 'development' ? err.message : undefined
-    });
+    console.error('🔥 Backend Crash:', err.message);
+    
+    // If the request was for an API, send JSON error
+    if (req.path.startsWith('/student') || req.path.startsWith('/public')) {
+        return res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error on backend.' 
+        });
+    }
+    
+    // If it's a frontend route, let express.static handle the HTML
+    next(err);
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server is running on http://localhost:${PORT}`);
-    initializeData();
-});
+// THEN your app.listen
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, () => console.log(`Server running on ${PORT}`));
