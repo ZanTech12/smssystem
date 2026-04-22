@@ -17,7 +17,8 @@ const corsOptions = {
         'http://192.168.10.3:3000',
         'http://localhost:5500',
         'http://localhost:3000',
-        'http://10.109.136.57:3000'
+        'http://10.109.136.57:3000',
+        'http://localhost:5173'
     ],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-auth-token'],
