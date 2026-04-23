@@ -193,7 +193,24 @@ const classSchema = new mongoose.Schema({
     },
     subjects: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Subject' }],
     students: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Student' }],
-    isActive: { type: Boolean, default: true }
+    isActive: { type: Boolean, default: true },
+    
+    // ✅ NEW: Result Access Block Fields
+    resultAccessBlocked: { 
+        type: Boolean, 
+        default: false 
+    },
+    resultBlockReason: { 
+        type: String, 
+        default: '' 
+    },
+    resultBlockedAt: { 
+        type: Date 
+    },
+    resultBlockedBy: { 
+        type: mongoose.Schema.Types.ObjectId, 
+        ref: 'Admin' 
+    }
 }, {
     timestamps: true,
     toJSON: { virtuals: true },
@@ -210,6 +227,39 @@ classSchema.virtual('studentCount', {
     foreignField: 'classId',
     count: true
 });
+
+const resultAccessScheduleSchema = new mongoose.Schema({
+    termId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Term',
+        required: true
+    },
+    sessionId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Session',
+        required: true
+    },
+    resultStartTime: {
+        type: Date,
+        required: true
+    },
+    resultDeadline: {
+        type: Date,
+        required: true
+    },
+    message: {
+        type: String,
+        default: 'Results are not available at this time. Please check back later.'
+    },
+    isActive: {
+        type: Boolean,
+        default: true
+    }
+}, {
+    timestamps: true
+});
+
+resultAccessScheduleSchema.index({ termId: 1, sessionId: 1 }, { unique: true });
 
 classSchema.pre('save', async function () {
     if (this.isNew || this.isModified('name') || this.isModified('level') || this.isModified('section') || this.isModified('session')) {
@@ -236,6 +286,25 @@ const studentSchema = new mongoose.Schema({
     gender: { type: String, enum: ['Male', 'Female', 'Other'] },
     owingFees: { type: Boolean, default: false },
     feesAccessGranted: { type: Boolean, default: false },
+    isDeleted: { type: Boolean, default: false },
+    
+    // ✅ NEW: Result Access Block Fields
+    resultAccessBlocked: { 
+        type: Boolean, 
+        default: false 
+    },
+    resultBlockReason: { 
+        type: String, 
+        default: '' 
+    },
+    resultBlockedAt: { 
+        type: Date 
+    },
+    resultBlockedBy: { 
+        type: mongoose.Schema.Types.ObjectId, 
+        ref: 'Admin' 
+    },
+    
     testResults: [{
         testId: String,
         score: Number,
@@ -302,7 +371,8 @@ const studentSubmissionSchema = new mongoose.Schema({
     correctAnswer: { type: Number, required: true },
     explanation: String,
     studentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Student', required: true },
-    status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' }
+    status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
+    isActive: { type: Boolean, default: true }
 });
 
 const testSchema = new mongoose.Schema({
@@ -454,10 +524,12 @@ const continuousAssessmentSchema = new mongoose.Schema({
     // Source tracking
     sourceTestId: { type: mongoose.Schema.Types.ObjectId, ref: 'Test' },
     
-    // Approval status
+   
+     // Approval status
     status: { type: String, enum: ['draft', 'submitted', 'approved'], default: 'draft' },
     approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
-    approvedAt: { type: Date }
+    approvedAt: { type: Date },
+    isActive: { type: Boolean, default: true }
 }, { 
     timestamps: true,
     toJSON: { virtuals: true },
@@ -502,9 +574,14 @@ const principalCommentSchema = new mongoose.Schema({
     },
     classTeacherComment: {
         type: String
+    },
+    isActive: {
+        type: Boolean,
+        default: true
     }
 }, {
-    timestamps: true
+    timestamps: true,
+    toJSON: { virtuals: true }
 });
 
 // Index for unique student per term/session
@@ -512,7 +589,6 @@ principalCommentSchema.index(
     { studentId: 1, termId: 1, sessionId: 1 }, 
     { unique: true }
 );
-
 
 // ===================================================================
 // *** TEACHER COMMENT SCHEMA ***
@@ -626,10 +702,11 @@ const attendanceSchema = new mongoose.Schema({
         default: 0,
         min: 0
     },
-    teacher_id: { 
+     teacher_id: { 
         type: mongoose.Schema.Types.ObjectId, 
         ref: 'Teacher' 
-    }
+    },
+    isActive: { type: Boolean, default: true }
 }, { 
     timestamps: true 
 });
@@ -641,6 +718,7 @@ attendanceSchema.index({
     term: 1, 
     session: 1 
 }, { unique: true });
+
 // ===================================================================
 // *** END OF ATTENDANCE SCHEMA ***
 // ===================================================================
@@ -668,7 +746,8 @@ const PrincipalComment = mongoose.model('PrincipalComment', principalCommentSche
 const TeacherComment = mongoose.model('TeacherComment', teacherCommentSchema);
 const ClassTeacherComment = mongoose.model('ClassTeacherComment', classTeacherCommentSchema);
 const SchoolOpenDays = mongoose.model('SchoolOpenDays', schoolOpenDaysSchema);
-const Attendance = mongoose.models.Attendance || mongoose.model('Attendance', attendanceSchema);
+const Attendance = mongoose.model('Attendance', attendanceSchema);
+const ResultAccessSchedule = mongoose.model('ResultAccessSchedule', resultAccessScheduleSchema);
 
 // ===================================================================
 // *** ADMISSION NUMBER GENERATOR ***
@@ -735,6 +814,335 @@ const isTeacherOrAdmin = (req, res, next) => {
         return res.status(403).json({ success: false, message: 'Access denied. Teacher or Admin role required.' });
     }
     next();
+};
+
+// ===================================================================
+// *** RESULT ACCESS CHECK MIDDLEWARE ***
+// ===================================================================
+const checkResultAccess = async (req, res, next) => {
+    try {
+        // Only apply to student role checking results
+        if (req.user && req.user.role === 'student') {
+            const student = await Student.findById(req.user.id)
+                .populate('classId', 'name level section resultAccessBlocked resultBlockReason');
+            
+            if (!student) {
+                return res.status(404).json({
+                    success: false,
+                    message: 'Student not found',
+                    code: 'STUDENT_NOT_FOUND'
+                });
+            }
+
+            // ==========================================
+            // CHECK 1: FEES_BLOCKED
+            // ==========================================
+            if (student.owingFees && !student.feesAccessGranted) {
+                console.log(`[RESULT ACCESS] FEES_BLOCKED for student: ${student.admissionNumber}`);
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. Please contact the school administration regarding your outstanding fees.',
+                    code: 'FEES_BLOCKED',
+                    data: {
+                        blocked: true,
+                        blockLevel: 'fees',
+                        blockReason: 'Outstanding school fees'
+                    }
+                });
+            }
+
+            // ==========================================
+            // CHECK 2: STUDENT_BLOCKED
+            // ==========================================
+            if (student.resultAccessBlocked) {
+                console.log(`[RESULT ACCESS] STUDENT_BLOCKED for student: ${student.admissionNumber}`);
+                return res.status(403).json({
+                    success: false,
+                    message: student.resultBlockReason || 'Your access to results has been blocked by the school administration.',
+                    code: 'STUDENT_BLOCKED',
+                    data: {
+                        blocked: true,
+                        blockLevel: 'student',
+                        blockReason: student.resultBlockReason,
+                        blockedAt: student.resultBlockedAt,
+                        blockedBy: 'Administration'
+                    }
+                });
+            }
+
+            // ==========================================
+            // CHECK 3: CLASS_BLOCKED
+            // ==========================================
+            if (student.classId && student.classId.resultAccessBlocked) {
+                console.log(`[RESULT ACCESS] CLASS_BLOCKED for student: ${student.admissionNumber}, class: ${student.classId.name}`);
+                return res.status(403).json({
+                    success: false,
+                    message: student.classId.resultBlockReason || `Result access is currently blocked for ${student.classId.name} ${student.classId.section || ''}. Please contact the school administration.`,
+                    code: 'CLASS_BLOCKED',
+                    data: {
+                        blocked: true,
+                        blockLevel: 'class',
+                        blockReason: student.classId.resultBlockReason,
+                        blockedAt: student.classId.resultBlockedAt,
+                        className: student.classId.name,
+                        classSection: student.classId.section
+                    }
+                });
+            }
+
+            // ==========================================
+            // CHECK 4 & 5: RESULT SCHEDULE (NOT_YET_AVAILABLE / DEADLINE_PASSED)
+            // ==========================================
+            const activeTerm = await Term.findOne({ status: 'active', isActive: true });
+            if (activeTerm) {
+                const schedule = await ResultAccessSchedule.findOne({
+                    termId: activeTerm._id,
+                    isActive: true
+                });
+
+                if (schedule) {
+                    const now = new Date();
+                    const startTime = new Date(schedule.resultStartTime);
+                    const deadline = new Date(schedule.resultDeadline);
+
+                    // CHECK 4: RESULTS_NOT_YET_AVAILABLE
+                    if (now < startTime) {
+                        const timeUntilStart = startTime - now;
+                        const hoursUntil = Math.floor(timeUntilStart / (1000 * 60 * 60));
+                        const minutesUntil = Math.floor((timeUntilStart % (1000 * 60 * 60)) / (1000 * 60));
+
+                        let timeDisplay = '';
+                        if (hoursUntil > 24) {
+                            const daysUntil = Math.floor(hoursUntil / 24);
+                            timeDisplay = `Results will be available in ${daysUntil} day(s)`;
+                        } else if (hoursUntil > 0) {
+                            timeDisplay = `Results will be available in ${hoursUntil} hour(s) and ${minutesUntil} minute(s)`;
+                        } else {
+                            timeDisplay = `Results will be available in ${minutesUntil} minute(s)`;
+                        }
+
+                        console.log(`[RESULT ACCESS] RESULTS_NOT_YET_AVAILABLE for student: ${student.admissionNumber}`);
+                        return res.status(403).json({
+                            success: false,
+                            message: schedule.message || 'Results are not yet available.',
+                            code: 'RESULTS_NOT_YET_AVAILABLE',
+                            data: {
+                                blocked: false,
+                                scheduleActive: true,
+                                status: 'before_start',
+                                resultStartTime: schedule.resultStartTime,
+                                resultDeadline: schedule.resultDeadline,
+                                currentTime: now,
+                                timeDisplay: timeDisplay
+                            }
+                        });
+                    }
+
+                    // CHECK 5: RESULTS_DEADLINE_PASSED
+                    if (now > deadline) {
+                        console.log(`[RESULT ACCESS] RESULTS_DEADLINE_PASSED for student: ${student.admissionNumber}`);
+                        return res.status(403).json({
+                            success: false,
+                            message: 'The result viewing period has ended. Please contact the school administration if you need access.',
+                            code: 'RESULTS_DEADLINE_PASSED',
+                            data: {
+                                blocked: false,
+                                scheduleActive: true,
+                                status: 'deadline_passed',
+                                resultStartTime: schedule.resultStartTime,
+                                resultDeadline: schedule.resultDeadline,
+                                currentTime: now,
+                                timeDisplay: 'Result viewing deadline has passed'
+                            }
+                        });
+                    }
+
+                    // Within valid time - attach schedule info to request
+                    req.resultSchedule = {
+                        resultStartTime: schedule.resultStartTime,
+                        resultDeadline: schedule.resultDeadline,
+                        isActive: true
+                    };
+                }
+            }
+        }
+        
+        next();
+    } catch (error) {
+        console.error('[RESULT ACCESS CHECK] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Error checking result access',
+            code: 'ACCESS_CHECK_ERROR'
+        });
+    }
+};
+
+// Public version for /student/check-results (no auth required)
+const checkPublicResultAccess = async (req, res, next) => {
+    try {
+        const { admissionNumber, firstName } = req.body;
+        
+        if (!admissionNumber || !firstName) {
+            return next(); // Let the main handler validate
+        }
+
+        const cleanAdmissionNumber = admissionNumber.trim();
+        const cleanFirstName = firstName.trim();
+
+        const student = await Student.findOne({
+            admissionNumber: { $regex: `^${cleanAdmissionNumber}$`, $options: 'i' },
+            firstName: { $regex: `^${cleanFirstName}$`, $options: 'i' },
+            isDeleted: { $ne: true }
+        }).populate('classId', 'name level section resultAccessBlocked resultBlockReason');
+
+        if (!student) {
+            return next(); // Let the main handler return 404
+        }
+
+        // ==========================================
+        // CHECK 1: FEES_BLOCKED
+        // ==========================================
+        if (student.owingFees && !student.feesAccessGranted) {
+            console.log(`[PUBLIC RESULT ACCESS] FEES_BLOCKED for: ${cleanAdmissionNumber}`);
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Please contact the school administration regarding your outstanding fees.',
+                code: 'FEES_BLOCKED',
+                data: {
+                    blocked: true,
+                    blockLevel: 'fees',
+                    blockReason: 'Outstanding school fees'
+                }
+            });
+        }
+
+        // ==========================================
+        // CHECK 2: STUDENT_BLOCKED
+        // ==========================================
+        if (student.resultAccessBlocked) {
+            console.log(`[PUBLIC RESULT ACCESS] STUDENT_BLOCKED for: ${cleanAdmissionNumber}`);
+            return res.status(403).json({
+                success: false,
+                message: student.resultBlockReason || 'Your access to results has been blocked by the school administration.',
+                code: 'STUDENT_BLOCKED',
+                data: {
+                    blocked: true,
+                    blockLevel: 'student',
+                    blockReason: student.resultBlockReason,
+                    blockedAt: student.resultBlockedAt,
+                    blockedBy: 'Administration'
+                }
+            });
+        }
+
+        // ==========================================
+        // CHECK 3: CLASS_BLOCKED
+        // ==========================================
+        if (student.classId && student.classId.resultAccessBlocked) {
+            console.log(`[PUBLIC RESULT ACCESS] CLASS_BLOCKED for: ${cleanAdmissionNumber}`);
+            return res.status(403).json({
+                success: false,
+                message: student.classId.resultBlockReason || `Result access is currently blocked for ${student.classId.name} ${student.classId.section || ''}. Please contact the school administration.`,
+                code: 'CLASS_BLOCKED',
+                data: {
+                    blocked: true,
+                    blockLevel: 'class',
+                    blockReason: student.classId.resultBlockReason,
+                    blockedAt: student.classId.resultBlockedAt,
+                    className: student.classId.name,
+                    classSection: student.classId.section
+                }
+            });
+        }
+
+        // ==========================================
+        // CHECK 4 & 5: RESULT SCHEDULE
+        // ==========================================
+        const activeTerm = await Term.findOne({ status: 'active', isActive: true });
+        if (activeTerm) {
+            const schedule = await ResultAccessSchedule.findOne({
+                termId: activeTerm._id,
+                isActive: true
+            });
+
+            if (schedule) {
+                const now = new Date();
+                const startTime = new Date(schedule.resultStartTime);
+                const deadline = new Date(schedule.resultDeadline);
+
+                // CHECK 4: RESULTS_NOT_YET_AVAILABLE
+                if (now < startTime) {
+                    const timeUntilStart = startTime - now;
+                    const hoursUntil = Math.floor(timeUntilStart / (1000 * 60 * 60));
+                    const minutesUntil = Math.floor((timeUntilStart % (1000 * 60 * 60)) / (1000 * 60));
+
+                    let timeDisplay = '';
+                    if (hoursUntil > 24) {
+                        const daysUntil = Math.floor(hoursUntil / 24);
+                        timeDisplay = `Results will be available in ${daysUntil} day(s)`;
+                    } else if (hoursUntil > 0) {
+                        timeDisplay = `Results will be available in ${hoursUntil} hour(s) and ${minutesUntil} minute(s)`;
+                    } else {
+                        timeDisplay = `Results will be available in ${minutesUntil} minute(s)`;
+                    }
+
+                    console.log(`[PUBLIC RESULT ACCESS] RESULTS_NOT_YET_AVAILABLE for: ${cleanAdmissionNumber}`);
+                    return res.status(403).json({
+                        success: false,
+                        message: schedule.message || 'Results are not yet available.',
+                        code: 'RESULTS_NOT_YET_AVAILABLE',
+                        data: {
+                            blocked: false,
+                            scheduleActive: true,
+                            status: 'before_start',
+                            resultStartTime: schedule.resultStartTime,
+                            resultDeadline: schedule.resultDeadline,
+                            currentTime: now,
+                            timeDisplay: timeDisplay
+                        }
+                    });
+                }
+
+                // CHECK 5: RESULTS_DEADLINE_PASSED
+                if (now > deadline) {
+                    console.log(`[PUBLIC RESULT ACCESS] RESULTS_DEADLINE_PASSED for: ${cleanAdmissionNumber}`);
+                    return res.status(403).json({
+                        success: false,
+                        message: 'The result viewing period has ended. Please contact the school administration if you need access.',
+                        code: 'RESULTS_DEADLINE_PASSED',
+                        data: {
+                            blocked: false,
+                            scheduleActive: true,
+                            status: 'deadline_passed',
+                            resultStartTime: schedule.resultStartTime,
+                            resultDeadline: schedule.resultDeadline,
+                            currentTime: now,
+                            timeDisplay: 'Result viewing deadline has passed'
+                        }
+                    });
+                }
+
+                // Store schedule info for the main handler
+                req.resultSchedule = {
+                    resultStartTime: schedule.resultStartTime,
+                    resultDeadline: schedule.resultDeadline,
+                    isActive: true
+                };
+            }
+        }
+
+        // Store student for main handler
+        req.checkedStudent = student;
+        next();
+    } catch (error) {
+        console.error('[PUBLIC RESULT ACCESS CHECK] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Error checking result access',
+            code: 'ACCESS_CHECK_ERROR'
+        });
+    }
 };
 
 // 7. Validation Middleware
@@ -932,10 +1340,11 @@ app.post('/login/student', async (req, res) => {
         const cleanFirstName = firstName.trim();
         const cleanLastName = lastName ? lastName.trim() : null;
 
-        // ✅ CASE-INSENSITIVE QUERY
+               // ✅ CASE-INSENSITIVE QUERY (Hides deleted students)
         const student = await Student.findOne({
             admissionNumber: { $regex: `^${cleanAdmissionNumber}$`, $options: 'i' },
-            firstName: { $regex: `^${cleanFirstName}$`, $options: 'i' }
+            firstName: { $regex: `^${cleanFirstName}$`, $options: 'i' },
+            isDeleted: { $ne: true }
         });
 
         if (!student) {
@@ -996,7 +1405,6 @@ app.post('/login/student', async (req, res) => {
         res.status(500).send('Server error');
     }
 });
-
 // ===================================================================
 // *** DASHBOARD AND COUNT ROUTES ***
 // ===================================================================
@@ -1012,7 +1420,7 @@ app.get('/teachers/count', authenticateToken, async (req, res) => {
 
 app.get('/students/count', authenticateToken, async (req, res) => {
     try {
-        const count = await Student.countDocuments();
+        const count = await Student.countDocuments({ isDeleted: { $ne: true } });
         res.json({ success: true, count });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -1088,7 +1496,7 @@ app.get('/dashboard/stats', authenticateToken, async (req, res) => {
         }
 
         if (req.user.role === 'student') {
-            const student = await Student.findById(req.user.id);
+                    const student = await Student.findOne({ _id: req.user.id, isDeleted: { $ne: true } });
             if (!student) {
                 return res.status(404).json({ success: false, message: 'Student not found' });
             }
@@ -1189,7 +1597,7 @@ app.get('/student/dashboard', authenticateToken, async (req, res) => {
             return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
         }
 
-        const student = await Student.findById(req.user.id).populate('classId', 'name level section');
+                const student = await Student.findOne({ _id: req.user.id, isDeleted: { $ne: true } }).populate('classId', 'name level section');
         if (!student) {
             return res.status(404).json({ success: false, message: 'Student not found' });
         }
@@ -1812,20 +2220,129 @@ app.get('/classes/all', authenticateToken, async (req, res) => {
 
 app.get('/students', authenticateToken, async (req, res) => {
     try {
-        const students = await Student.find().populate('classId');
+        const students = await Student.find({ isDeleted: { $ne: true } }).populate('classId');
         res.json({ success: true, data: students });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
 });
 
-app.get('/students/:id', authenticateToken, async (req, res) => {
+// ===================================================================
+// *** RECYCLE BIN ROUTES — MUST be before /students/:id ***
+// ===================================================================
+
+// GET - View all deleted students
+app.get('/students/recycle-bin', authenticateToken, async (req, res) => {
     try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const deletedStudents = await Student.find({ isDeleted: true }).populate('classId', 'name level section');
+        
+        res.json({ success: true, data: deletedStudents });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+// PATCH - Restore a student from recycle bin
+app.patch('/students/recycle-bin/:id/restore', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const student = await Student.findById(req.params.id);
+        if (!student || !student.isDeleted) {
+            return res.status(404).json({ success: false, message: 'Student not found in recycle bin.' });
+        }
+
+        const studentId = req.params.id;
+
+        // Restore student
+        student.isDeleted = false;
+        await student.save();
+
+        // Restore all associated data
+        await Promise.all([
+            student.classId 
+                ? Class.findByIdAndUpdate(student.classId, { $addToSet: { students: studentId } }) 
+                : Promise.resolve(),
+            
+            ContinuousAssessment.updateMany({ studentId: studentId }, { $set: { isActive: true } }),
+            TeacherComment.updateMany({ studentId: studentId }, { $set: { isActive: true } }),
+            ClassTeacherComment.updateMany({ student_id: studentId }, { $set: { isActive: true } }),
+            PrincipalComment.updateMany({ studentId: studentId }, { $set: { isActive: true } }),
+            Attendance.updateMany({ student_id: studentId }, { $set: { isActive: true } }),
+            StudentSubmission.updateMany({ studentId: studentId }, { $set: { isActive: true } })
+        ]);
+
+        console.log(`[RECYCLE BIN] Student ${student.firstName} ${student.lastName} restored successfully.`);
+
+        res.json({ 
+            success: true, 
+            message: `Student "${student.firstName} ${student.lastName}" and all associated records have been restored.` 
+        });
+    } catch (error) {
+        console.error('[RECYCLE BIN RESTORE] Error:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+// DELETE - Permanently delete student and ALL their data forever
+app.delete('/students/recycle-bin/:id/permanent', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const student = await Student.findById(req.params.id);
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found.' });
+        }
+
+        const studentId = req.params.id;
+
+        // Permanently delete from ALL collections
+        await Promise.all([
+            student.classId 
+                ? Class.findByIdAndUpdate(student.classId, { $pull: { students: studentId } }) 
+                : Promise.resolve(),
+            
+            ContinuousAssessment.deleteMany({ studentId: studentId }),
+            TeacherComment.deleteMany({ studentId: studentId }),
+            ClassTeacherComment.deleteMany({ student_id: studentId }),
+            PrincipalComment.deleteMany({ studentId: studentId }),
+            Attendance.deleteMany({ student_id: studentId }),
+            StudentSubmission.deleteMany({ studentId: studentId })
+        ]);
+
+        // Finally, delete the student document itself
+        await Student.findByIdAndDelete(studentId);
+
+        console.log(`[PERM DELETE] Student ${student.firstName} ${student.lastName} permanently destroyed.`);
+
+        res.json({ 
+            success: true, 
+            message: `Student "${student.firstName} ${student.lastName}" has been permanently deleted from the system.` 
+        });
+    } catch (error) {
+        console.error('[PERM DELETE] Error:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+// ===================================================================
+// *** END OF RECYCLE BIN ROUTES ***
+// ===================================================================
+
+app.get('/students/:id', authenticateToken, async (req, res) => {    try {
         if (req.user.role === 'student' && req.user.id !== req.params.id) {
             return res.status(403).json({ success: false, message: 'Access denied. You can only view your own profile.' });
         }
 
-        const student = await Student.findById(req.params.id)
+        const student = await Student.findOne({ _id: req.params.id, isDeleted: { $ne: true } })
             .populate('classId', 'name level section');
 
         if (!student) {
@@ -2169,7 +2686,7 @@ app.put('/students/:id', authenticateToken, async (req, res) => {
     try {
         const { firstName, lastName, admissionNumber, classId, gender } = req.body;
 
-        const student = await Student.findById(req.params.id);
+               const student = await Student.findOne({ _id: req.params.id, isDeleted: { $ne: true } });
         if (!student) {
             return res.status(404).json({
                 success: false,
@@ -2222,66 +2739,164 @@ app.put('/students/:id', authenticateToken, async (req, res) => {
     }
 });
 
+// ===================================================================
+// *** SOFT DELETE STUDENT (Move to Recycle Bin) ***
+// ===================================================================
 app.delete('/students/:id', authenticateToken, async (req, res) => {
     try {
-        const student = await Student.findByIdAndDelete(req.params.id);
-        if (student && student.classId) {
-            await Class.findByIdAndUpdate(student.classId, { $pull: { students: student._id } });
+        const student = await Student.findById(req.params.id);
+        if (!student || student.isDeleted) {
+            return res.status(404).json({ success: false, message: 'Student not found or already in recycle bin.' });
         }
-        res.json({ success: true, message: 'Student deleted successfully' });
+
+        const studentId = req.params.id;
+
+        // Soft delete the student
+        student.isDeleted = true;
+        await student.save();
+
+        // Hide all associated data concurrently
+        await Promise.all([
+            // Remove from class list visually
+            student.classId 
+                ? Class.findByIdAndUpdate(student.classId, { $pull: { students: studentId } }) 
+                : Promise.resolve(),
+            
+            // Hide Continuous Assessments (Scores)
+            ContinuousAssessment.updateMany({ studentId: studentId }, { $set: { isActive: false } }),
+            
+            // Hide Teacher Comments (already uses isActive schema)
+            TeacherComment.updateMany({ studentId: studentId }, { $set: { isActive: false } }),
+            
+            // Hide Class Teacher Comments (already uses isActive schema)
+            ClassTeacherComment.updateMany({ student_id: studentId }, { $set: { isActive: false } }),
+            
+            // Hide Principal Comments
+            PrincipalComment.updateMany({ studentId: studentId }, { $set: { isActive: false } }),
+            
+            // Hide Attendance Records
+            Attendance.updateMany({ student_id: studentId }, { $set: { isActive: false } }),
+            
+            // Hide Student Submissions
+            StudentSubmission.updateMany({ studentId: studentId }, { $set: { isActive: false } })
+        ]);
+
+        console.log(`[RECYCLE BIN] Student ${student.firstName} ${student.lastName} moved to recycle bin.`);
+
+        res.json({ 
+            success: true, 
+            message: `Student "${student.firstName} ${student.lastName}" moved to Recycle Bin. All records have been hidden.` 
+        });
+    } catch (error) {
+        console.error('[RECYCLE BIN] Error:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+// ===================================================================
+// *** RECYCLE BIN ROUTES ***
+// ===================================================================
+
+// GET - View all deleted students
+app.get('/students/recycle-bin', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const deletedStudents = await Student.find({ isDeleted: true }).populate('classId', 'name level section');
+        
+        res.json({ success: true, data: deletedStudents });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
 });
 
-app.delete('/students/:studentId/test-results/:testId', authenticateToken, async (req, res) => {
+// PATCH - Restore a student from recycle bin
+app.patch('/students/recycle-bin/:id/restore', authenticateToken, async (req, res) => {
     try {
-        const { studentId, testId } = req.params;
-
-        console.log(`[DELETE TEST RESULT] Attempting to delete test result for student ${studentId}, test ${testId}`);
-
-        const student = await Student.findById(studentId);
-        if (!student) {
-            console.log(`[DELETE TEST RESULT] Student not found: ${studentId}`);
-            return res.status(404).json({
-                success: false,
-                message: 'Student not found'
-            });
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
         }
 
-        const testResultIndex = student.testResults.findIndex(
-            result => result.testId.toString() === testId
-        );
-
-        if (testResultIndex === -1) {
-            console.log(`[DELETE TEST RESULT] Test result not found for test ${testId}`);
-            return res.status(404).json({
-                success: false,
-                message: 'Test result not found'
-            });
+        const student = await Student.findById(req.params.id);
+        if (!student || !student.isDeleted) {
+            return res.status(404).json({ success: false, message: 'Student not found in recycle bin.' });
         }
 
-        const removedResult = student.testResults.splice(testResultIndex, 1)[0];
+        const studentId = req.params.id;
+
+        // Restore student
+        student.isDeleted = false;
         await student.save();
 
-        console.log(`[DELETE TEST RESULT] Successfully deleted test result:`, removedResult);
+        // Restore all associated data
+        await Promise.all([
+            // Re-add to class if they still have a classId
+            student.classId 
+                ? Class.findByIdAndUpdate(student.classId, { $addToSet: { students: studentId } }) 
+                : Promise.resolve(),
+            
+            ContinuousAssessment.updateMany({ studentId: studentId }, { $set: { isActive: true } }),
+            TeacherComment.updateMany({ studentId: studentId }, { $set: { isActive: true } }),
+            ClassTeacherComment.updateMany({ student_id: studentId }, { $set: { isActive: true } }),
+            PrincipalComment.updateMany({ studentId: studentId }, { $set: { isActive: true } }),
+            Attendance.updateMany({ student_id: studentId }, { $set: { isActive: true } }),
+            StudentSubmission.updateMany({ studentId: studentId }, { $set: { isActive: true } })
+        ]);
 
-        res.json({
-            success: true,
-            message: 'Test result deleted successfully',
-            data: {
-                studentId: student._id,
-                testId: testId,
-                deletedResult: removedResult
-            }
+        console.log(`[RECYCLE BIN] Student ${student.firstName} ${student.lastName} restored successfully.`);
+
+        res.json({ 
+            success: true, 
+            message: `Student "${student.firstName} ${student.lastName}" and all associated records have been restored.` 
         });
     } catch (error) {
-        console.error('[DELETE TEST RESULT] Error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Internal server error',
-            error: error.message
+        console.error('[RECYCLE BIN RESTORE] Error:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+// DELETE - Permanently delete student and ALL their data forever
+app.delete('/students/recycle-bin/:id/permanent', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const student = await Student.findById(req.params.id);
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found.' });
+        }
+
+        const studentId = req.params.id;
+
+        // Permanently delete from ALL collections
+        await Promise.all([
+            student.classId 
+                ? Class.findByIdAndUpdate(student.classId, { $pull: { students: studentId } }) 
+                : Promise.resolve(),
+            
+            ContinuousAssessment.deleteMany({ studentId: studentId }),
+            TeacherComment.deleteMany({ studentId: studentId }),
+            ClassTeacherComment.deleteMany({ student_id: studentId }),
+            PrincipalComment.deleteMany({ studentId: studentId }),
+            Attendance.deleteMany({ student_id: studentId }),
+            StudentSubmission.deleteMany({ studentId: studentId })
+        ]);
+
+        // Finally, delete the student document itself
+        await Student.findByIdAndDelete(studentId);
+
+        console.log(`[PERM DELETE] Student ${student.firstName} ${student.lastName} permanently destroyed.`);
+
+        res.json({ 
+            success: true, 
+            message: `Student "${student.firstName} ${student.lastName}" has been permanently deleted from the system.` 
         });
+    } catch (error) {
+        console.error('[PERM DELETE] Error:', error);
+        res.status(500).json({ success: false, message: error.message });
     }
 });
 
@@ -3832,7 +4447,7 @@ app.get('/student/tests', authenticateToken, async (req, res) => {
             return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
         }
 
-        const student = await Student.findById(req.user.id);
+                const student = await Student.findOne({ _id: req.user.id, isDeleted: { $ne: true } });
         console.log(`[STUDENT TESTS] Found student:`, student ? student._id : 'null');
 
         if (!student) {
@@ -3892,7 +4507,7 @@ app.get('/student/tests/:id', authenticateToken, async (req, res) => {
             return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
         }
 
-        const student = await Student.findById(req.user.id);
+                const student = await Student.findOne({ _id: req.user.id, isDeleted: { $ne: true } });
         if (!student || !student.classId) {
             return res.status(404).json({ success: false, message: 'Student class not found' });
         }
@@ -3977,7 +4592,7 @@ app.post('/student/tests/:id/submit', authenticateToken, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Answers are required' });
         }
 
-        const student = await Student.findById(req.user.id).populate('classId');
+        const student = await Student.findOne({ _id: req.user.id, isDeleted: { $ne: true } }).populate('classId');
         if (!student) {
             return res.status(404).json({ success: false, message: 'Student not found' });
         }
@@ -4053,6 +4668,7 @@ app.get('/students/fees-summary', authenticateToken, async (req, res) => {
     try {
         const summary = await Student.aggregate([
             {
+                $match: { isDeleted: { $ne: true } }, // Hide deleted students
                 $group: {
                     _id: null,
                     totalStudents: { $sum: 1 },
@@ -4088,13 +4704,16 @@ app.get('/students/fees-summary', authenticateToken, async (req, res) => {
 // *** END OF FEES ACCESS TOGGLE ROUTES ***
 // ===================================================================
 
-app.get('/student/test-results', authenticateToken, async (req, res) => {
+app.get('/student/test-results', authenticateToken, checkResultAccess, async (req, res) => {
     try {
+        // If middleware blocked access, response was already sent
+        if (res.headersSent) return;
+
         if (req.user.role !== 'student') {
             return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
         }
 
-        const student = await Student.findById(req.user.id).select('testResults');
+        const student = await Student.findOne({ _id: req.user.id, isDeleted: { $ne: true } }).select('testResults');
         if (!student) {
             return res.status(404).json({ success: false, message: 'Student not found' });
         }
@@ -4130,7 +4749,8 @@ app.get('/student/test-results', authenticateToken, async (req, res) => {
 
         res.json({
             success: true,
-            data: detailedResults
+            data: detailedResults,
+            resultSchedule: req.resultSchedule || null  // ✅ Include schedule
         });
     } catch (error) {
         console.error('Error fetching student test results:', error);
@@ -4148,7 +4768,7 @@ app.get('/student/test-schedule', authenticateToken, async (req, res) => {
             return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
         }
 
-        const student = await Student.findById(req.user.id);
+                const student = await Student.findOne({ _id: req.user.id, isDeleted: { $ne: true } });
         if (!student) {
             return res.status(404).json({ success: false, message: 'Student not found' });
         }
@@ -4256,7 +4876,7 @@ app.get('/student/all-tests', authenticateToken, async (req, res) => {
             return res.status(403).json({ success: false, message: 'Access denied. Student role required.' });
         }
 
-        const student = await Student.findById(req.user.id);
+                const student = await Student.findOne({ _id: req.user.id, isDeleted: { $ne: true } });
         if (!student || !student.classId) {
             return res.status(404).json({ success: false, message: 'Student class not found' });
         }
@@ -4474,7 +5094,7 @@ app.get('/test-results/test/:testId', authenticateToken, isTeacherOrAdmin, async
             });
         }
 
-        const students = await Student.find({ classId: test.classId._id })
+         const students = await Student.find({ classId: test.classId._id, isDeleted: { $ne: true } })
             .select('firstName lastName admissionNumber testResults');
 
         const results = [];
@@ -4601,7 +5221,7 @@ app.get('/test-results/class/:classId', authenticateToken, isTeacherOrAdmin, asy
             .populate('subjectId', 'name code')
             .sort({ startDate: -1 });
 
-        const students = await Student.find({ classId })
+                const students = await Student.find({ classId, isDeleted: { $ne: true } })
             .select('firstName lastName admissionNumber testResults');
 
         const studentResultsByTest = {};
@@ -4856,7 +5476,7 @@ app.get('/test-results/export/:testId', authenticateToken, isTeacherOrAdmin, asy
             });
         }
 
-        const students = await Student.find({ classId: test.classId._id })
+                const students = await Student.find({ classId: test.classId._id, isDeleted: { $ne: true } })
             .select('firstName lastName admissionNumber testResults');
 
         const results = [];
@@ -5800,7 +6420,7 @@ app.post('/principal-comments/generate', authenticateToken, async (req, res) => 
         const studentQuery = {};
         if (classId) studentQuery.classId = classId;
 
-        const students = await Student.find(studentQuery)
+                const students = await Student.find({ ...studentQuery, isDeleted: { $ne: true } })
             .select('_id firstName lastName admissionNumber classId')
             .sort({ lastName: 1, firstName: 1 });
 
@@ -5841,11 +6461,17 @@ app.post('/principal-comments/generate', authenticateToken, async (req, res) => 
             }
 
             // Upsert the principal comment
-            const existingComment = await PrincipalComment.findOne({
+                     // Upsert the principal comment (Handle isActive to prevent Duplicate Key crash)
+            let existingComment = await PrincipalComment.findOne({
                 studentId: student._id,
                 termId: termId,
                 sessionId: sessionId
             });
+
+            // If a comment exists but was soft-deleted, restore it instead of creating a new one
+            if (existingComment && !existingComment.isActive) {
+                existingComment.isActive = true;
+            }
 
             let savedComment;
 
@@ -6979,7 +7605,7 @@ app.delete('/grading-systems/:id', authenticateToken, async (req, res) => {
 app.get('/continuous-assessments', authenticateToken, async (req, res) => {
     try {
         const { classId, subjectId, termId, sessionId, studentId, teacherId, status } = req.query;
-        const query = {};
+        const query = { isActive: true };
 
         if (classId) query.classId = classId;
         if (subjectId) query.subjectId = subjectId;
@@ -7123,7 +7749,7 @@ app.get('/teacher/ca/:classId/:subjectId/students', authenticateToken, async (re
         }
 
         // Get students in the class
-        const students = await Student.find({ classId })
+                const students = await Student.find({ classId, isDeleted: { $ne: true } })
             .select('firstName lastName admissionNumber gender')
             .sort({ lastName: 1, firstName: 1 });
 
@@ -8380,8 +9006,9 @@ app.get('/report-cards/print-data', authenticateToken, async (req, res) => {
         }
 
         // Get all students in these classes
-        const students = await Student.find({ 
-            classId: { $in: parsedClassIds } 
+              const students = await Student.find({ 
+            classId: { $in: parsedClassIds },
+            isDeleted: { $ne: true }
         })
             .select('firstName lastName admissionNumber gender classId')
             .sort({ lastName: 1, firstName: 1 });
@@ -9572,7 +10199,7 @@ app.get('/teacher/ca/:classId/:subjectId/students', authenticateToken, async (re
         }
 
         // Get students in the class
-        const students = await Student.find({ classId })
+                const students = await Student.find({ classId, isDeleted: { $ne: true } })
             .select('firstName lastName admissionNumber gender')
             .sort({ lastName: 1, firstName: 1 });
 
@@ -11928,7 +12555,7 @@ app.get('/teacher/comments/:classId/:subjectId/students', authenticateToken, asy
         }
 
         // Get students in the class
-        const students = await Student.find({ classId })
+                     const students = await Student.find({ classId, isDeleted: { $ne: true } })
             .select('firstName lastName admissionNumber gender')
             .sort({ lastName: 1, firstName: 1 });
 
@@ -12228,10 +12855,122 @@ app.get('/report-cards/student/:studentId', authenticateToken, async (req, res) 
     }
 });
 
-// Student check results (public-like endpoint with admission number and first name)
-// Student check results (public-like endpoint with admission number and first name)
-app.post('/student/check-results', async (req, res) => {
+// GET - Get result access status for a logged-in student (for dashboard display)
+app.get('/student/result-access-status', authenticateToken, async (req, res) => {
     try {
+        if (req.user.role !== 'student') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Student role required.' 
+            });
+        }
+
+        const student = await Student.findById(req.user.id)
+            .populate('classId', 'name level section resultAccessBlocked resultBlockReason');
+
+        if (!student) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Student not found' 
+            });
+        }
+
+        const resultStatus = {
+            canAccess: true,
+            studentBlocked: false,
+            classBlocked: false,
+            scheduleActive: false,
+            scheduleStatus: null,
+            scheduleDetails: null,
+            blockReason: null
+        };
+
+        // Check student block
+        if (student.resultAccessBlocked) {
+            resultStatus.canAccess = false;
+            resultStatus.studentBlocked = true;
+            resultStatus.blockReason = student.resultBlockReason;
+        }
+
+        // Check class block
+        if (student.classId && student.classId.resultAccessBlocked) {
+            resultStatus.canAccess = false;
+            resultStatus.classBlocked = true;
+            resultStatus.blockReason = student.classId.resultBlockReason;
+        }
+
+        // Check schedule
+        const activeTerm = await Term.findOne({ status: 'active', isActive: true });
+        if (activeTerm) {
+            const schedule = await ResultAccessSchedule.findOne({
+                termId: activeTerm._id,
+                isActive: true
+            });
+
+            if (schedule) {
+                resultStatus.scheduleActive = true;
+                const now = new Date();
+                const startTime = new Date(schedule.resultStartTime);
+                const deadline = new Date(schedule.resultDeadline);
+
+                let scheduleStatus = 'active';
+                let timeRemaining = null;
+
+                if (now < startTime) {
+                    scheduleStatus = 'before_start';
+                    resultStatus.canAccess = false;
+                    const diff = startTime - now;
+                    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+                    const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+                    const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+                    timeRemaining = { days, hours, minutes };
+                } else if (now > deadline) {
+                    scheduleStatus = 'deadline_passed';
+                    resultStatus.canAccess = false;
+                    const diff = now - deadline;
+                    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+                    timeRemaining = { daysSinceExpired: days };
+                } else {
+                    const diff = deadline - now;
+                    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+                    const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+                    const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+                    timeRemaining = { days, hours, minutes };
+                }
+
+                resultStatus.scheduleStatus = scheduleStatus;
+                resultStatus.scheduleDetails = {
+                    resultStartTime: schedule.resultStartTime,
+                    resultDeadline: schedule.resultDeadline,
+                    message: schedule.message,
+                    timeRemaining
+                };
+            }
+        }
+
+        res.json({
+            success: true,
+            data: resultStatus
+        });
+    } catch (error) {
+        console.error('[STUDENT RESULT STATUS] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// Student check results (public-like endpoint with admission number and first name)
+// Student check results (public-like endpoint with admission number and first name)
+// Student check results (public-like endpoint with admission number and first name)
+// WITH RESULT ACCESS BLOCKING AND SCHEDULE CHECKS
+app.post('/student/check-results', checkPublicResultAccess, async (req, res) => {
+    try {
+        // If middleware already blocked access, response was already sent
+        if (res.headersSent) return;
+
         const { admissionNumber, firstName, termId, sessionId } = req.body;
 
         if (!admissionNumber || !firstName) {
@@ -12241,43 +12980,14 @@ app.post('/student/check-results', async (req, res) => {
             });
         }
 
-        // ✅ CLEAN INPUTS - Trim whitespace and normalize
-        const cleanAdmissionNumber = admissionNumber.trim().toUpperCase();
-        const cleanFirstName = firstName.trim();
-
-        console.log(`[CHECK RESULTS] Looking for student: Admission="${cleanAdmissionNumber}", Name="${cleanFirstName}"`);
-
-        // ✅ IMPROVED QUERY - Case-insensitive firstName search
-        const student = await Student.findOne({
-            admissionNumber: { $regex: `^${cleanAdmissionNumber}$`, $options: 'i' },
-            firstName: { $regex: `^${cleanFirstName}$`, $options: 'i' }
+        // Use the student that was checked by middleware if available
+        const student = req.checkedStudent || await Student.findOne({
+            admissionNumber: { $regex: `^${admissionNumber.trim()}$`, $options: 'i' },
+            firstName: { $regex: `^${firstName.trim()}$`, $options: 'i' },
+            isDeleted: { $ne: true }
         }).populate('classId', 'name level section');
 
         if (!student) {
-            console.log(`[CHECK RESULTS] Student NOT found for: ${cleanAdmissionNumber} / ${cleanFirstName}`);
-            
-            // ✅ DEBUG: Try to find what's close
-            const byAdmissionOnly = await Student.findOne({
-                admissionNumber: { $regex: `^${cleanAdmissionNumber}$`, $options: 'i' }
-            }).select('firstName lastName admissionNumber');
-            
-            if (byAdmissionOnly) {
-                console.log(`[CHECK RESULTS] Found by admission only: "${byAdmissionOnly.firstName} ${byAdmissionOnly.lastName}"`);
-                return res.status(404).json({ 
-                    success: false, 
-                    message: `First name does not match. You entered "${cleanFirstName}". Please check and try again.`,
-                    debug: {
-                        admissionFound: true,
-                        storedFirstName: byAdmissionOnly.firstName
-                    }
-                });
-            }
-            
-            // Check if admission number exists at all
-            const admissionExists = await Student.findOne({
-                admissionNumber: { $regex: cleanAdmissionNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' }
-            }).select('admissionNumber');
-            
             return res.status(404).json({ 
                 success: false, 
                 message: 'Student not found. Please check your Admission Number and First Name.' 
@@ -12285,21 +12995,6 @@ app.post('/student/check-results', async (req, res) => {
         }
 
         console.log(`[CHECK RESULTS] Student FOUND: ${student.firstName} ${student.lastName} (${student.admissionNumber})`);
-
-        // ===================================================================
-        // *** FEES ACCESS CHECK ***
-        // ===================================================================
-        if (student.owingFees && !student.feesAccessGranted) {
-            console.log(`[CHECK RESULTS] FEES BLOCKED for: ${student.admissionNumber}`);
-            return res.status(403).json({
-                success: false,
-                message: 'Access denied. Please contact the school administration regarding your outstanding fees.',
-                code: 'FEES_BLOCKED'
-            });
-        }
-        // ===================================================================
-        // *** END OF FEES ACCESS CHECK ***
-        // ===================================================================
 
         // Get active term/session if not specified
         let term = await Term.findOne({ status: 'active', isActive: true }).populate('session', 'name');
@@ -12467,7 +13162,9 @@ app.post('/student/check-results', async (req, res) => {
                     percentage: timesOpen > 0 ? Math.round((timesPresent / timesOpen) * 100) : 0
                 },
                 principalComment: principalComment ? principalComment.comment : '',
-                classTeacherComment: classTeacherComment
+                classTeacherComment: classTeacherComment,
+                // ✅ Include schedule info if available
+                resultSchedule: req.resultSchedule || null
             }
         });
     } catch (error) {
@@ -12524,7 +13221,7 @@ app.get('/report-cards/class/:classId', authenticateToken, async (req, res) => {
         }
 
         // Get all students in class
-        const students = await Student.find({ classId })
+                const students = await Student.find({ classId, isDeleted: { $ne: true } })
             .select('firstName lastName admissionNumber gender')
             .sort({ lastName: 1, firstName: 1 });
 
@@ -12768,6 +13465,796 @@ app.patch('/students/:id/toggle-owing', authenticateToken, async (req, res) => {
     } catch (error) {
         console.error('[FEES STATUS] Error:', error);
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+// ===================================================================
+// *** RESULT ACCESS BLOCK ROUTES - ADMIN ***
+// ===================================================================
+
+// PATCH - Toggle individual student result access
+app.patch('/students/:id/toggle-result-access', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        // ✅ FIX: Safely get reason - req.body might be undefined
+        const reason = req.body?.reason || '';
+        const student = await Student.findById(req.params.id);
+        
+        if (!student) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Student not found' 
+            });
+        }
+
+        // Toggle the block status
+        student.resultAccessBlocked = !student.resultAccessBlocked;
+        
+        if (student.resultAccessBlocked) {
+            student.resultBlockReason = reason || 'Result access has been blocked by administration.';
+            student.resultBlockedAt = new Date();
+            student.resultBlockedBy = req.user.id;
+        } else {
+            student.resultBlockReason = '';
+            student.resultBlockedAt = null;
+            student.resultBlockedBy = null;
+        }
+
+        await student.save();
+
+        const action = student.resultAccessBlocked ? 'BLOCKED' : 'UNBLOCKED';
+        console.log(`[RESULT ACCESS] Student ${student.firstName} ${student.lastName} (${student.admissionNumber}) result access ${action}`);
+
+        res.json({
+            success: true,
+            message: `Result access ${student.resultAccessBlocked ? 'blocked' : 'unblocked'} for ${student.firstName} ${student.lastName}`,
+            data: {
+                _id: student._id,
+                firstName: student.firstName,
+                lastName: student.lastName,
+                admissionNumber: student.admissionNumber,
+                resultAccessBlocked: student.resultAccessBlocked,
+                resultBlockReason: student.resultBlockReason,
+                resultBlockedAt: student.resultBlockedAt
+            }
+        });
+    } catch (error) {
+        console.error('[RESULT ACCESS] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// PATCH - Set student result block with reason (explicit set)
+app.patch('/students/:id/block-result-access', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const { blocked, reason } = req.body;
+        
+        if (blocked === undefined) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'blocked (true/false) is required.' 
+            });
+        }
+
+        const student = await Student.findById(req.params.id);
+        
+        if (!student) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Student not found' 
+            });
+        }
+
+        student.resultAccessBlocked = blocked;
+        
+        if (blocked) {
+            student.resultBlockReason = reason || 'Result access has been blocked by administration.';
+            student.resultBlockedAt = new Date();
+            student.resultBlockedBy = req.user.id;
+        } else {
+            student.resultBlockReason = '';
+            student.resultBlockedAt = null;
+            student.resultBlockedBy = null;
+        }
+
+        await student.save();
+
+        console.log(`[RESULT ACCESS] Student ${student.admissionNumber} result access set to: ${blocked ? 'BLOCKED' : 'UNBLOCKED'}`);
+
+        res.json({
+            success: true,
+            message: `Result access ${blocked ? 'blocked' : 'unblocked'} for ${student.firstName} ${student.lastName}`,
+            data: {
+                _id: student._id,
+                firstName: student.firstName,
+                lastName: student.lastName,
+                admissionNumber: student.admissionNumber,
+                resultAccessBlocked: student.resultAccessBlocked,
+                resultBlockReason: student.resultBlockReason,
+                resultBlockedAt: student.resultBlockedAt
+            }
+        });
+    } catch (error) {
+        console.error('[RESULT ACCESS] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// PATCH - Toggle class result access
+app.patch('/classes/:id/toggle-result-access', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        // ✅ FIX: Safely get reason - req.body might be undefined
+        const reason = req.body?.reason || '';
+        const classData = await Class.findById(req.params.id);
+        
+        if (!classData) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Class not found' 
+            });
+        }
+
+        classData.resultAccessBlocked = !classData.resultAccessBlocked;
+        
+        if (classData.resultAccessBlocked) {
+            classData.resultBlockReason = reason || `Result access blocked for ${classData.name} ${classData.section || ''}.`;
+            classData.resultBlockedAt = new Date();
+            classData.resultBlockedBy = req.user.id;
+        } else {
+            classData.resultBlockReason = '';
+            classData.resultBlockedAt = null;
+            classData.resultBlockedBy = null;
+        }
+
+        await classData.save();
+
+        const action = classData.resultAccessBlocked ? 'BLOCKED' : 'UNBLOCKED';
+        const className = `${classData.name} ${classData.section || ''}`.trim();
+        
+        // Count affected students
+        const affectedStudents = await Student.countDocuments({ 
+            classId: classData._id, 
+            isDeleted: { $ne: true } 
+        });
+
+        console.log(`[RESULT ACCESS] Class ${className} result access ${action}. Affects ${affectedStudents} student(s).`);
+
+        res.json({
+            success: true,
+            message: `Result access ${classData.resultAccessBlocked ? 'blocked' : 'unblocked'} for ${className}`,
+            data: {
+                _id: classData._id,
+                name: classData.name,
+                section: classData.section,
+                level: classData.level,
+                resultAccessBlocked: classData.resultAccessBlocked,
+                resultBlockReason: classData.resultBlockReason,
+                resultBlockedAt: classData.resultBlockedAt,
+                affectedStudents: affectedStudents
+            }
+        });
+    } catch (error) {
+        console.error('[RESULT ACCESS] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// PATCH - Set class result block with reason (explicit set)
+app.patch('/classes/:id/block-result-access', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const { blocked, reason } = req.body;
+        
+        if (blocked === undefined) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'blocked (true/false) is required.' 
+            });
+        }
+
+        const classData = await Class.findById(req.params.id);
+        
+        if (!classData) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Class not found' 
+            });
+        }
+
+        classData.resultAccessBlocked = blocked;
+        
+        if (blocked) {
+            classData.resultBlockReason = reason || `Result access blocked for ${classData.name} ${classData.section || ''}.`;
+            classData.resultBlockedAt = new Date();
+            classData.resultBlockedBy = req.user.id;
+        } else {
+            classData.resultBlockReason = '';
+            classData.resultBlockedAt = null;
+            classData.resultBlockedBy = null;
+        }
+
+        await classData.save();
+
+        const className = `${classData.name} ${classData.section || ''}`.trim();
+        const affectedStudents = await Student.countDocuments({ 
+            classId: classData._id, 
+            isDeleted: { $ne: true } 
+        });
+
+        console.log(`[RESULT ACCESS] Class ${className} result access set to: ${blocked ? 'BLOCKED' : 'UNBLOCKED'}. Affects ${affectedStudents} student(s).`);
+
+        res.json({
+            success: true,
+            message: `Result access ${blocked ? 'blocked' : 'unblocked'} for ${className}`,
+            data: {
+                _id: classData._id,
+                name: classData.name,
+                section: classData.section,
+                level: classData.level,
+                resultAccessBlocked: classData.resultAccessBlocked,
+                resultBlockReason: classData.resultBlockReason,
+                resultBlockedAt: classData.resultBlockedAt,
+                affectedStudents: affectedStudents
+            }
+        });
+    } catch (error) {
+        console.error('[RESULT ACCESS] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// PATCH - Bulk block/unblock students by class
+app.patch('/students/bulk-result-access', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const { classId, blocked, reason, studentIds } = req.body;
+
+        if (blocked === undefined) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'blocked (true/false) is required.' 
+            });
+        }
+
+        let query = { isDeleted: { $ne: true } };
+        
+        if (classId) {
+            query.classId = classId;
+        }
+        
+        if (studentIds && Array.isArray(studentIds) && studentIds.length > 0) {
+            query._id = { $in: studentIds };
+        }
+
+        const updateData = {
+            resultAccessBlocked: blocked,
+            resultBlockReason: blocked ? (reason || 'Result access blocked by administration.') : '',
+            resultBlockedAt: blocked ? new Date() : null,
+            resultBlockedBy: blocked ? req.user.id : null
+        };
+
+        const result = await Student.updateMany(query, { $set: updateData });
+
+        console.log(`[RESULT ACCESS BULK] ${blocked ? 'Blocked' : 'Unblocked'} result access for ${result.modifiedCount} student(s)`);
+
+        res.json({
+            success: true,
+            message: `Result access ${blocked ? 'blocked' : 'unblocked'} for ${result.modifiedCount} student(s)`,
+            data: {
+                modified: result.modifiedCount,
+                matched: result.matchedCount
+            }
+        });
+    } catch (error) {
+        console.error('[RESULT ACCESS BULK] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// ===================================================================
+// *** RESULT ACCESS SCHEDULE ROUTES ***
+// ===================================================================
+
+// GET - Get current result access schedule
+app.get('/result-access-schedule', authenticateToken, async (req, res) => {
+    try {
+        const { termId, sessionId, includeInactive } = req.query;
+        const query = {};
+
+        if (termId) query.termId = termId;
+        if (!includeInactive) query.isActive = true;
+
+        let schedule = await ResultAccessSchedule.findOne(query)
+            .populate('termId', 'name status')
+            .populate('sessionId', 'name');
+
+        // If no schedule found for specific term, try active term
+        if (!schedule && !termId) {
+            const activeTerm = await Term.findOne({ status: 'active', isActive: true });
+            if (activeTerm) {
+                schedule = await ResultAccessSchedule.findOne({
+                    termId: activeTerm._id,
+                    isActive: true
+                }).populate('termId', 'name status').populate('sessionId', 'name');
+            }
+        }
+
+        // Calculate current status
+        let currentStatus = 'no_schedule';
+        let timeRemaining = null;
+        
+        if (schedule) {
+            const now = new Date();
+            const startTime = new Date(schedule.resultStartTime);
+            const deadline = new Date(schedule.resultDeadline);
+
+            if (!schedule.isActive) {
+                currentStatus = 'inactive';
+            } else if (now < startTime) {
+                currentStatus = 'before_start';
+                const diff = startTime - now;
+                const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+                const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+                const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+                timeRemaining = { days, hours, minutes, total: diff };
+            } else if (now > deadline) {
+                currentStatus = 'deadline_passed';
+            } else {
+                currentStatus = 'active';
+                const diff = deadline - now;
+                const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+                const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+                const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+                timeRemaining = { days, hours, minutes, total: diff };
+            }
+        }
+
+        res.json({
+            success: true,
+            data: schedule,
+            meta: {
+                currentStatus,
+                timeRemaining,
+                currentTime: new Date()
+            }
+        });
+    } catch (error) {
+        console.error('[RESULT SCHEDULE] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// GET - Get all result access schedules (admin view)
+app.get('/result-access-schedules', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const schedules = await ResultAccessSchedule.find()
+            .populate('termId', 'name status')
+            .populate('sessionId', 'name')
+            .sort({ createdAt: -1 });
+
+        // Add current status to each schedule
+        const now = new Date();
+        const schedulesWithStatus = schedules.map(schedule => {
+            const startTime = new Date(schedule.resultStartTime);
+            const deadline = new Date(schedule.resultDeadline);
+
+            let currentStatus = 'inactive';
+            if (schedule.isActive) {
+                if (now < startTime) {
+                    currentStatus = 'before_start';
+                } else if (now > deadline) {
+                    currentStatus = 'deadline_passed';
+                } else {
+                    currentStatus = 'active';
+                }
+            }
+
+            return {
+                ...schedule.toObject(),
+                currentStatus
+            };
+        });
+
+        res.json({
+            success: true,
+            data: schedulesWithStatus
+        });
+    } catch (error) {
+        console.error('[RESULT SCHEDULES] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// POST - Create result access schedule
+app.post('/result-access-schedule', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const { termId, sessionId, resultStartTime, resultDeadline, message, isActive } = req.body;
+
+        // Validate required fields
+        if (!termId || !sessionId || !resultStartTime || !resultDeadline) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Term, Session, Start Time, and Deadline are required.' 
+            });
+        }
+
+        // Validate dates
+        const startTime = new Date(resultStartTime);
+        const deadline = new Date(resultDeadline);
+
+        if (isNaN(startTime.getTime()) || isNaN(deadline.getTime())) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Invalid date format for start time or deadline.' 
+            });
+        }
+
+        if (deadline <= startTime) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Deadline must be after start time.' 
+            });
+        }
+
+        // Validate term and session exist
+        const [termExists, sessionExists] = await Promise.all([
+            Term.findById(termId),
+            Session.findById(sessionId)
+        ]);
+
+        if (!termExists) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Term not found.' 
+            });
+        }
+
+        if (!sessionExists) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Session not found.' 
+            });
+        }
+
+        // Check for existing schedule for this term
+        const existingSchedule = await ResultAccessSchedule.findOne({ termId });
+        if (existingSchedule) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'A schedule already exists for this term. Please update it instead.',
+                existingScheduleId: existingSchedule._id
+            });
+        }
+
+        const schedule = new ResultAccessSchedule({
+            termId,
+            sessionId,
+            resultStartTime: startTime,
+            resultDeadline: deadline,
+            message: message || 'Results are not available at this time. Please check back later.',
+            isActive: isActive !== undefined ? isActive : true
+        });
+
+        await schedule.save();
+        await schedule.populate(['termId', 'sessionId']);
+
+        console.log(`[RESULT SCHEDULE] Created schedule for term ${termExists.name}: ${startTime} to ${deadline}`);
+
+        res.status(201).json({
+            success: true,
+            message: 'Result access schedule created successfully',
+            data: schedule
+        });
+    } catch (error) {
+        console.error('[RESULT SCHEDULE] Error creating:', error);
+        if (error.code === 11000) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'A schedule already exists for this term.' 
+            });
+        }
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// PUT - Update result access schedule
+app.put('/result-access-schedule/:id', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const { resultStartTime, resultDeadline, message, isActive, termId, sessionId } = req.body;
+
+        const schedule = await ResultAccessSchedule.findById(req.params.id);
+        if (!schedule) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Schedule not found.' 
+            });
+        }
+
+        // Validate dates if provided
+        if (resultStartTime || resultDeadline) {
+            const startTime = resultStartTime ? new Date(resultStartTime) : schedule.resultStartTime;
+            const deadline = resultDeadline ? new Date(resultDeadline) : schedule.resultDeadline;
+
+            if (isNaN(startTime.getTime()) || isNaN(deadline.getTime())) {
+                return res.status(400).json({ 
+                    success: false, 
+                    message: 'Invalid date format.' 
+                });
+            }
+
+            if (deadline <= startTime) {
+                return res.status(400).json({ 
+                    success: false, 
+                    message: 'Deadline must be after start time.' 
+                });
+            }
+        }
+
+        // Update fields
+        if (resultStartTime) schedule.resultStartTime = new Date(resultStartTime);
+        if (resultDeadline) schedule.resultDeadline = new Date(resultDeadline);
+        if (message !== undefined) schedule.message = message;
+        if (isActive !== undefined) schedule.isActive = isActive;
+        if (termId) schedule.termId = termId;
+        if (sessionId) schedule.sessionId = sessionId;
+
+        await schedule.save();
+        await schedule.populate(['termId', 'sessionId']);
+
+        console.log(`[RESULT SCHEDULE] Updated schedule ${schedule._id}`);
+
+        res.json({
+            success: true,
+            message: 'Result access schedule updated successfully',
+            data: schedule
+        });
+    } catch (error) {
+        console.error('[RESULT SCHEDULE] Error updating:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// PATCH - Toggle schedule active status
+app.patch('/result-access-schedule/:id/toggle-active', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const schedule = await ResultAccessSchedule.findById(req.params.id);
+        if (!schedule) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Schedule not found.' 
+            });
+        }
+
+        schedule.isActive = !schedule.isActive;
+        await schedule.save();
+        await schedule.populate(['termId', 'sessionId']);
+
+        console.log(`[RESULT SCHEDULE] Schedule ${schedule._id} ${schedule.isActive ? 'activated' : 'deactivated'}`);
+
+        res.json({
+            success: true,
+            message: `Schedule ${schedule.isActive ? 'activated' : 'deactivated'}`,
+            data: schedule
+        });
+    } catch (error) {
+        console.error('[RESULT SCHEDULE] Error toggling:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// DELETE - Delete result access schedule
+app.delete('/result-access-schedule/:id', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const schedule = await ResultAccessSchedule.findByIdAndDelete(req.params.id);
+        if (!schedule) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Schedule not found.' 
+            });
+        }
+
+        console.log(`[RESULT SCHEDULE] Deleted schedule ${req.params.id}`);
+
+        res.json({
+            success: true,
+            message: 'Result access schedule deleted successfully'
+        });
+    } catch (error) {
+        console.error('[RESULT SCHEDULE] Error deleting:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// Public result access status (for result check page)
+app.get('/public/result-access-status', async (req, res) => {
+    try {
+        const resultStatus = {
+            scheduleActive: false,
+            scheduleStatus: null,
+            scheduleDetails: null,
+            message: null
+        };
+
+        const activeTerm = await Term.findOne({ status: 'active', isActive: true });
+        
+        if (activeTerm) {
+            const schedule = await ResultAccessSchedule.findOne({
+                termId: activeTerm._id,
+                isActive: true
+            });
+
+            if (schedule) {
+                resultStatus.scheduleActive = true;
+                const now = new Date();
+                const startTime = new Date(schedule.resultStartTime);
+                const deadline = new Date(schedule.resultDeadline);
+
+                let scheduleStatus = 'active';
+                let timeRemaining = null;
+
+                if (now < startTime) {
+                    scheduleStatus = 'before_start';
+                    const diff = startTime - now;
+                    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+                    const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+                    const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+                    timeRemaining = { days, hours, minutes };
+                    
+                    let timeDisplay = '';
+                    if (days > 0) {
+                        timeDisplay = `Results will be available in ${days} day(s) and ${hours} hour(s)`;
+                    } else if (hours > 0) {
+                        timeDisplay = `Results will be available in ${hours} hour(s) and ${minutes} minute(s)`;
+                    } else {
+                        timeDisplay = `Results will be available in ${minutes} minute(s)`;
+                    }
+                    resultStatus.message = schedule.message || timeDisplay;
+                } else if (now > deadline) {
+                    scheduleStatus = 'deadline_passed';
+                    resultStatus.message = 'The result viewing period has ended.';
+                } else {
+                    const diff = deadline - now;
+                    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+                    const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+                    const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+                    timeRemaining = { days, hours, minutes };
+                    resultStatus.message = 'Results are currently available.';
+                }
+
+                resultStatus.scheduleStatus = scheduleStatus;
+                resultStatus.scheduleDetails = {
+                    resultStartTime: schedule.resultStartTime,
+                    resultDeadline: schedule.resultDeadline,
+                    timeRemaining
+                };
+            } else {
+                resultStatus.message = 'No result schedule has been set.';
+            }
+        } else {
+            resultStatus.message = 'No active term found.';
+        }
+
+        res.json({
+            success: true,
+            data: resultStatus
+        });
+    } catch (error) {
+        console.error('[PUBLIC RESULT STATUS] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error' 
+        });
     }
 });
 
