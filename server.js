@@ -20,7 +20,9 @@ const corsOptions = {
         'http://10.109.136.57:3000',
         'http://localhost:5173',
         'https://datforteschools.com.ng',
-        'www.datforteschools.com.ng'
+        'https://www.datforteschools.com.ng', // ✅ ADDED https:// HERE
+        'https://datforte-git-main-zantechs-projects.vercel.app',
+        'https://datforte-qhe3tl9hi-zantechs-projects.vercel.app'
     ],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-auth-token'],
@@ -29,16 +31,6 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
-
-// Request logger
-app.use((req, res, next) => {
-    console.log(`[INCOMING] ${req.method} ${req.originalUrl}`);
-    next();
-});
-
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
 // ==========================================
 // 🛑 ADD THIS BLOCK TO STOP CORB
 // ==========================================
@@ -49,6 +41,7 @@ app.use(['/student', '/public'], (req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
 });
+
 // ==========================================
 
 // ✅ Serve frontend build
