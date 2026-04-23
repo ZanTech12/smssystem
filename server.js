@@ -9,7 +9,6 @@ const axios = require('axios');
 
 const app = express();
 
-
 // CORS - handles OPTIONS automatically
 const corsOptions = {
     origin: [
@@ -20,9 +19,12 @@ const corsOptions = {
         'http://10.109.136.57:3000',
         'http://localhost:5173',
         'https://datforteschools.com.ng',
-        'https://www.datforteschools.com.ng', // ✅ ADDED https:// HERE
+        'https://www.datforteschools.com.ng', 
         'https://datforte-git-main-zantechs-projects.vercel.app',
-        'https://datforte-qhe3tl9hi-zantechs-projects.vercel.app'
+        'https://datforte-qhe3tl9hi-zantechs-projects.vercel.app',
+        'https://www.datforte-qhe3tl9hi-zantechs-projects.vercel.app',
+        'https://datforte.vercel.app',
+        'https://www.datforte.vercel.app'
     ],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'x-auth-token'],
@@ -31,18 +33,22 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
+
+// ==========================================
+// ✅ FIX: ADD BODY PARSER HERE!
+// ==========================================
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+// ==========================================
+
 // ==========================================
 // 🛑 ADD THIS BLOCK TO STOP CORB
 // ==========================================
-// Forces API routes to ALWAYS return JSON, 
-// preventing express.static from sending HTML on errors!
 app.use(['/student', '/public'], (req, res, next) => {
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
 });
-
-// ==========================================
 
 // ✅ Serve frontend build
 app.use(express.static(path.join(__dirname, 'frontend', 'build')));
@@ -51,7 +57,6 @@ app.use(express.static(path.join(__dirname, 'frontend', 'build')));
 app.get('/', (req, res) =>
     res.json({ status: "SchoolCBT Backend is running successfully ✅" })
 );
-
 
 // ================= DATABASE =================
 mongoose.connect(process.env.MONGODB_URI, {})
