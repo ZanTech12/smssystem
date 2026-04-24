@@ -15525,6 +15525,1211 @@ app.get('/admin/ca/clear-approval-status/preview', authenticateToken, async (req
     }
 });
 
+
+// ===================================================================
+// *** ADMIN STUDENT SCORES MANAGEMENT ***
+// Admin-only routes to view/edit any student's CA scores
+// (Bypasses teacher assignment checks)
+// ===================================================================
+
+// Middleware to verify admin role for these routes
+const requireAdmin = (req, res, next) => {
+    if (req.user.role !== 'admin') {
+        return res.status(403).json({
+            success: false,
+            message: 'Access denied. Admin role required.'
+        });
+    }
+    next();
+};
+
+// ─────────────────────────────────────────────────────────────
+// GET - Admin view of a student's complete academic profile
+// Shows: student info, class, subjects, and all CA scores
+// Endpoint: GET /admin/students/:studentId/academic-profile
+// Query: termId, sessionId
+// ─────────────────────────────────────────────────────────────
+app.get('/admin/students/:studentId/academic-profile', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { studentId } = req.params;
+        const { termId, sessionId } = req.query;
+
+        // Validate studentId
+        if (!mongoose.Types.ObjectId.isValid(studentId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid student ID format.'
+            });
+        }
+
+        // Get student with class info
+        const student = await Student.findOne({
+            _id: studentId,
+            isDeleted: { $ne: true }
+        }).populate('classId', 'name level section session subjects teacherId');
+
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found or has been deleted.'
+            });
+        }
+
+        // Resolve term and session
+        const resolved = await resolveTermAndSession(termId, sessionId);
+
+        if (!resolved.termId || !resolved.sessionId) {
+            return res.status(400).json({
+                success: false,
+                message: 'No valid term or session found. Please create a term and session first.'
+            });
+        }
+
+        // Get subjects from the student's class
+        const classSubjects = student.classId?.subjects || [];
+        const populatedSubjects = await Subject.find({
+            _id: { $in: classSubjects }
+        }).select('name code classLevel').sort({ name: 1 });
+
+        // Get all CA records for this student in this term/session
+        const assessments = await ContinuousAssessment.find({
+            studentId: student._id,
+            termId: resolved.termId,
+            sessionId: resolved.sessionId,
+            isActive: true
+        })
+            .populate('subjectId', 'name code')
+            .populate('classId', 'name level section')
+            .populate('teacherId', 'firstName lastName')
+            .populate('approvedBy', 'name')
+            .sort({ 'subjectId.name': 1 });
+
+        // Build subjects map with scores
+        const subjectsWithScores = populatedSubjects.map(subject => {
+            const assessment = assessments.find(
+                a => a.subjectId && a.subjectId._id.toString() === subject._id.toString()
+            );
+
+            return {
+                subjectId: subject._id,
+                subjectName: subject.name,
+                subjectCode: subject.code,
+                classLevel: subject.classLevel,
+                hasScore: !!assessment,
+                assessment: assessment ? {
+                    id: assessment._id,
+                    classId: assessment.classId?._id,
+                    className: assessment.classId ? `${assessment.classId.name} ${assessment.classId.section || ''}`.trim() : 'N/A',
+                    teacherId: assessment.teacherId?._id,
+                    teacherName: assessment.teacherId ? `${assessment.teacherId.firstName} ${assessment.teacherId.lastName}` : 'N/A',
+                    testScore: assessment.testScore || 0,
+                    noteTakingScore: assessment.noteTakingScore || 0,
+                    assignmentScore: assessment.assignmentScore || 0,
+                    totalCA: assessment.totalCA || 0,
+                    examScore: assessment.examScore || 0,
+                    totalScore: assessment.totalScore || 0,
+                    grade: assessment.grade || '',
+                    remark: assessment.remark || '',
+                    status: assessment.status || 'draft',
+                    approvedBy: assessment.approvedBy?.name || null,
+                    approvedAt: assessment.approvedAt || null,
+                    updatedAt: assessment.updatedAt
+                } : null
+            };
+        });
+
+        // Also get any assessments from OTHER classes (if student was transferred)
+        const otherClassAssessments = assessments.filter(
+            a => !a.classId || !student.classId || a.classId._id.toString() !== student.classId._id.toString()
+        );
+
+        // Calculate summary statistics
+        const scoredAssessments = assessments.filter(a => a.totalScore > 0);
+        const totalScore = scoredAssessments.reduce((sum, a) => sum + a.totalScore, 0);
+        const averageScore = scoredAssessments.length > 0
+            ? Math.round((totalScore / scoredAssessments.length) * 100) / 100
+            : 0;
+
+        // Grade distribution
+        const gradeDistribution = {};
+        scoredAssessments.forEach(a => {
+            const g = a.grade || 'N/A';
+            gradeDistribution[g] = (gradeDistribution[g] || 0) + 1;
+        });
+
+        res.json({
+            success: true,
+            data: {
+                student: {
+                    _id: student._id,
+                    firstName: student.firstName,
+                    lastName: student.lastName,
+                    admissionNumber: student.admissionNumber,
+                    gender: student.gender,
+                    classId: student.classId?._id,
+                    className: student.classId ? `${student.classId.name} ${student.classId.section || ''}`.trim() : 'Not Assigned',
+                    classLevel: student.classId?.level || 'N/A',
+                    classSession: student.classId?.session || 'N/A',
+                    classTeacher: student.classId?.teacherId
+                        ? `${student.classId.teacherId.firstName || ''} ${student.classId.teacherId.lastName || ''}`.trim()
+                        : 'Not Assigned'
+                },
+                termInfo: {
+                    id: resolved.termId,
+                    name: resolved.termName
+                },
+                sessionInfo: {
+                    id: resolved.sessionId,
+                    name: resolved.sessionName
+                },
+                subjects: subjectsWithScores,
+                otherClassScores: otherClassAssessments.map(a => ({
+                    id: a._id,
+                    subjectName: a.subjectId?.name || 'Unknown',
+                    className: a.classId ? `${a.classId.name} ${a.classId.section || ''}`.trim() : 'N/A',
+                    testScore: a.testScore,
+                    noteTakingScore: a.noteTakingScore,
+                    assignmentScore: a.assignmentScore,
+                    totalCA: a.totalCA,
+                    examScore: a.examScore,
+                    totalScore: a.totalScore,
+                    grade: a.grade
+                })),
+                summary: {
+                    totalSubjects: populatedSubjects.length,
+                    subjectsWithScores: scoredAssessments.length,
+                    subjectsWithoutScores: populatedSubjects.length - scoredAssessments.length,
+                    totalScore,
+                    averageScore,
+                    gradeDistribution,
+                    statusBreakdown: {
+                        draft: assessments.filter(a => a.status === 'draft').length,
+                        submitted: assessments.filter(a => a.status === 'submitted').length,
+                        approved: assessments.filter(a => a.status === 'approved').length
+                    }
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN STUDENT PROFILE] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// GET - Get all CA scores for a student (with detailed filters)
+// Endpoint: GET /admin/students/:studentId/scores
+// Query: classId, subjectId, termId, sessionId, status, page, limit
+// ─────────────────────────────────────────────────────────────
+app.get('/admin/students/:studentId/scores', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { studentId } = req.params;
+        const { classId, subjectId, termId, sessionId, status, page = 1, limit = 100 } = req.query;
+
+        if (!mongoose.Types.ObjectId.isValid(studentId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid student ID format.'
+            });
+        }
+
+        // Verify student exists
+        const student = await Student.findOne({
+            _id: studentId,
+            isDeleted: { $ne: true }
+        }).select('firstName lastName admissionNumber classId');
+
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found.'
+            });
+        }
+
+        // Resolve term/session
+        const resolved = await resolveTermAndSession(termId, sessionId);
+
+        // Build query
+        const query = {
+            studentId: new mongoose.Types.ObjectId(studentId),
+            isActive: true
+        };
+
+        if (resolved.termId) query.termId = resolved.termId;
+        if (resolved.sessionId) query.sessionId = resolved.sessionId;
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (status) query.status = status;
+
+        const skip = (page - 1) * limit;
+
+        const [assessments, total] = await Promise.all([
+            ContinuousAssessment.find(query)
+                .populate('classId', 'name level section')
+                .populate('subjectId', 'name code')
+                .populate('termId', 'name')
+                .populate('sessionId', 'name')
+                .populate('teacherId', 'firstName lastName')
+                .populate('approvedBy', 'name')
+                .sort({ updatedAt: -1 })
+                .skip(skip)
+                .limit(parseInt(limit)),
+            ContinuousAssessment.countDocuments(query)
+        ]);
+
+        // Format assessments for frontend
+        const formattedAssessments = assessments.map(a => ({
+            id: a._id,
+            studentId: a.studentId,
+            classId: a.classId?._id,
+            className: a.classId ? `${a.classId.name} ${a.classId.section || ''}`.trim() : 'N/A',
+            classLevel: a.classId?.level || 'N/A',
+            subjectId: a.subjectId?._id,
+            subjectName: a.subjectId?.name || 'Unknown',
+            subjectCode: a.subjectId?.code || '',
+            termId: a.termId?._id,
+            termName: a.termId?.name || 'Unknown',
+            sessionId: a.sessionId?._id,
+            sessionName: a.sessionId?.name || 'Unknown',
+            teacherId: a.teacherId?._id,
+            teacherName: a.teacherId ? `${a.teacherId.firstName} ${a.teacherId.lastName}` : 'N/A',
+            // ── THE SCORE FIELDS ──
+            testScore: a.testScore || 0,
+            noteTakingScore: a.noteTakingScore || 0,
+            assignmentScore: a.assignmentScore || 0,
+            totalCA: a.totalCA || 0,
+            examScore: a.examScore || 0,
+            totalScore: a.totalScore || 0,
+            grade: a.grade || '',
+            remark: a.remark || '',
+            // ── STATUS ──
+            status: a.status || 'draft',
+            approvedBy: a.approvedBy?.name || null,
+            approvedAt: a.approvedAt || null,
+            sourceTestId: a.sourceTestId || null,
+            updatedAt: a.updatedAt,
+            createdAt: a.createdAt
+        }));
+
+        // Calculate summary
+        const scoredRecords = assessments.filter(a => a.totalScore > 0);
+        const summary = {
+            totalRecords: total,
+            scoredRecords: scoredRecords.length,
+            unscoredRecords: total - scoredRecords.length,
+            averageScore: scoredRecords.length > 0
+                ? Math.round((scoredRecords.reduce((sum, a) => sum + a.totalScore, 0) / scoredRecords.length) * 100) / 100
+                : 0,
+            highestScore: scoredRecords.length > 0 ? Math.max(...scoredRecords.map(a => a.totalScore)) : 0,
+            lowestScore: scoredRecords.length > 0 ? Math.min(...scoredRecords.map(a => a.totalScore)) : 0,
+            statusBreakdown: {
+                draft: assessments.filter(a => a.status === 'draft').length,
+                submitted: assessments.filter(a => a.status === 'submitted').length,
+                approved: assessments.filter(a => a.status === 'approved').length
+            }
+        };
+
+        res.json({
+            success: true,
+            data: {
+                student: {
+                    _id: student._id,
+                    firstName: student.firstName,
+                    lastName: student.lastName,
+                    admissionNumber: student.admissionNumber
+                },
+                assessments: formattedAssessments,
+                summary
+            },
+            pagination: {
+                page: parseInt(page),
+                limit: parseInt(limit),
+                total,
+                pages: Math.ceil(total / limit)
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN STUDENT SCORES] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// PUT - Edit a specific CA record's scores (admin override)
+// Endpoint: PUT /admin/ca/:assessmentId/edit-scores
+// Body: { testScore, noteTakingScore, assignmentScore, examScore, status }
+// ─────────────────────────────────────────────────────────────
+app.put('/admin/ca/:assessmentId/edit-scores', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { assessmentId } = req.params;
+
+        if (!mongoose.Types.ObjectId.isValid(assessmentId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid assessment ID format.'
+            });
+        }
+
+        const assessment = await ContinuousAssessment.findById(assessmentId);
+
+        if (!assessment) {
+            return res.status(404).json({
+                success: false,
+                message: 'Assessment record not found.'
+            });
+        }
+
+        if (!assessment.isActive) {
+            return res.status(400).json({
+                success: false,
+                message: 'This assessment record has been deactivated.'
+            });
+        }
+
+        const { testScore, noteTakingScore, assignmentScore, examScore, status } = req.body;
+
+        // Score validation helper
+        const validateScore = (score, max, fieldName) => {
+            if (score === undefined || score === null) return { valid: true, value: null };
+            const num = Number(score);
+            if (isNaN(num)) {
+                return { valid: false, error: `${fieldName} must be a number.` };
+            }
+            if (num < 0 || num > max) {
+                return { valid: false, error: `${fieldName} must be between 0 and ${max}.` };
+            }
+            return { valid: true, value: Math.round(num * 100) / 100 };
+        };
+
+        // Validate each score field
+        const testResult = validateScore(testScore, 20, 'Test Score');
+        if (!testResult.valid) {
+            return res.status(400).json({ success: false, message: testResult.error });
+        }
+
+        const noteResult = validateScore(noteTakingScore, 10, 'Note Taking Score');
+        if (!noteResult.valid) {
+            return res.status(400).json({ success: false, message: noteResult.error });
+        }
+
+        const assignResult = validateScore(assignmentScore, 10, 'Assignment Score');
+        if (!assignResult.valid) {
+            return res.status(400).json({ success: false, message: assignResult.error });
+        }
+
+        const examResult = validateScore(examScore, 60, 'Exam Score');
+        if (!examResult.valid) {
+            return res.status(400).json({ success: false, message: examResult.error });
+        }
+
+        // Validate status if provided
+        if (status !== undefined && !['draft', 'submitted', 'approved'].includes(status)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Status must be one of: draft, submitted, approved.'
+            });
+        }
+
+        // Store old values for logging
+        const oldValues = {
+            testScore: assessment.testScore,
+            noteTakingScore: assessment.noteTakingScore,
+            assignmentScore: assessment.assignmentScore,
+            totalCA: assessment.totalCA,
+            examScore: assessment.examScore,
+            totalScore: assessment.totalScore,
+            grade: assessment.grade,
+            status: assessment.status
+        };
+
+        // Update scores
+        if (testResult.value !== null) assessment.testScore = testResult.value;
+        if (noteResult.value !== null) assessment.noteTakingScore = noteResult.value;
+        if (assignResult.value !== null) assessment.assignmentScore = assignResult.value;
+        if (examResult.value !== null) assessment.examScore = examResult.value;
+
+        // Recalculate CA total
+        assessment.totalCA = (assessment.testScore || 0) + (assessment.noteTakingScore || 0) + (assessment.assignmentScore || 0);
+
+        // Recalculate total score
+        assessment.totalScore = assessment.totalCA + (assessment.examScore || 0);
+
+        // Recalculate grade
+        const { grade, remark } = await calculateGrade(assessment.totalScore);
+        assessment.grade = grade;
+        assessment.remark = remark;
+
+        // Handle status changes
+        if (status === 'approved') {
+            assessment.status = 'approved';
+            assessment.approvedBy = req.user.id;
+            assessment.approvedAt = new Date();
+        } else if (status === 'submitted') {
+            assessment.status = 'submitted';
+            // Keep approvedBy/approvedAt if previously approved
+        } else if (status === 'draft') {
+            assessment.status = 'draft';
+            // Clear approval if reverting to draft
+            if (oldValues.status === 'approved') {
+                assessment.approvedBy = undefined;
+                assessment.approvedAt = undefined;
+            }
+        }
+
+        await assessment.save();
+
+        // Populate for response
+        await assessment.populate([
+            'studentId',
+            'classId',
+            'subjectId',
+            'termId',
+            'sessionId',
+            'teacherId',
+            'approvedBy'
+        ]);
+
+        // Log the change
+        console.log(`[ADMIN EDIT SCORES] Assessment ${assessmentId} edited by admin ${req.user.id}:`);
+        console.log(`  Student: ${assessment.studentId?.firstName || 'Unknown'} ${assessment.studentId?.lastName || ''}`);
+        console.log(`  Subject: ${assessment.subjectId?.name || 'Unknown'}`);
+        console.log(`  OLD: Test=${oldValues.testScore}, Note=${oldValues.noteTakingScore}, Assign=${oldValues.assignmentScore}, Exam=${oldValues.examScore}, Total=${oldValues.totalScore}, Grade=${oldValues.grade}`);
+        console.log(`  NEW: Test=${assessment.testScore}, Note=${assessment.noteTakingScore}, Assign=${assessment.assignmentScore}, Exam=${assessment.examScore}, Total=${assessment.totalScore}, Grade=${assessment.grade}`);
+        console.log(`  Status: ${oldValues.status} -> ${assessment.status}`);
+
+        res.json({
+            success: true,
+            message: 'Scores updated successfully.',
+            data: {
+                id: assessment._id,
+                studentId: assessment.studentId?._id,
+                studentName: assessment.studentId ? `${assessment.studentId.firstName} ${assessment.studentId.lastName}` : 'Unknown',
+                classId: assessment.classId?._id,
+                className: assessment.classId ? `${assessment.classId.name} ${assessment.classId.section || ''}`.trim() : 'N/A',
+                subjectId: assessment.subjectId?._id,
+                subjectName: assessment.subjectId?.name || 'Unknown',
+                termName: assessment.termId?.name || 'Unknown',
+                sessionName: assessment.sessionId?.name || 'Unknown',
+                // ── SCORES ──
+                testScore: assessment.testScore,
+                noteTakingScore: assessment.noteTakingScore,
+                assignmentScore: assessment.assignmentScore,
+                totalCA: assessment.totalCA,
+                examScore: assessment.examScore,
+                totalScore: assessment.totalScore,
+                grade: assessment.grade,
+                remark: assessment.remark,
+                // ── STATUS ──
+                status: assessment.status,
+                approvedBy: assessment.approvedBy?.name || null,
+                approvedAt: assessment.approvedAt,
+                updatedAt: assessment.updatedAt
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN EDIT SCORES] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// POST - Create or update (upsert) a CA record for a student
+// Endpoint: POST /admin/ca/upsert
+// Body: { studentId, classId, subjectId, termId, sessionId, teacherId, testScore, noteTakingScore, assignmentScore, examScore, status }
+// ─────────────────────────────────────────────────────────────
+app.post('/admin/ca/upsert', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const {
+            studentId, classId, subjectId, termId, sessionId, teacherId,
+            testScore, noteTakingScore, assignmentScore, examScore, status
+        } = req.body;
+
+        // Validate required fields
+        if (!studentId || !classId || !subjectId || !termId || !sessionId) {
+            return res.status(400).json({
+                success: false,
+                message: 'studentId, classId, subjectId, termId, and sessionId are required.'
+            });
+        }
+
+        // Validate ObjectIds
+        const ids = { studentId, classId, subjectId, termId, sessionId };
+        for (const [name, id] of Object.entries(ids)) {
+            if (!mongoose.Types.ObjectId.isValid(id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Invalid ${name} format.`
+                });
+            }
+        }
+
+        // Verify references exist
+        const [student, classExists, subject, term, session] = await Promise.all([
+            Student.findOne({ _id: studentId, isDeleted: { $ne: true } }),
+            Class.findById(classId),
+            Subject.findById(subjectId),
+            Term.findById(termId),
+            Session.findById(sessionId)
+        ]);
+
+        if (!student) {
+            return res.status(404).json({ success: false, message: 'Student not found or has been deleted.' });
+        }
+        if (!classExists) {
+            return res.status(404).json({ success: false, message: 'Class not found.' });
+        }
+        if (!subject) {
+            return res.status(404).json({ success: false, message: 'Subject not found.' });
+        }
+        if (!term) {
+            return res.status(404).json({ success: false, message: 'Term not found.' });
+        }
+        if (!session) {
+            return res.status(404).json({ success: false, message: 'Session not found.' });
+        }
+
+        // Score validation
+        const validateScore = (score, max, fieldName) => {
+            if (score === undefined || score === null) return 0;
+            const num = Number(score);
+            if (isNaN(num)) throw new Error(`${fieldName} must be a number.`);
+            if (num < 0 || num > max) throw new Error(`${fieldName} must be between 0 and ${max}.`);
+            return Math.round(num * 100) / 100;
+        };
+
+        try {
+            const validatedTest = validateScore(testScore, 20, 'Test Score');
+            const validatedNote = validateScore(noteTakingScore, 10, 'Note Taking Score');
+            const validatedAssign = validateScore(assignmentScore, 10, 'Assignment Score');
+            const validatedExam = validateScore(examScore, 60, 'Exam Score');
+        } catch (validationError) {
+            return res.status(400).json({
+                success: false,
+                message: validationError.message
+            });
+        }
+
+        const finalTestScore = validateScore(testScore, 20, 'Test Score');
+        const finalNoteScore = validateScore(noteTakingScore, 10, 'Note Taking Score');
+        const finalAssignScore = validateScore(assignmentScore, 10, 'Assignment Score');
+        const finalExamScore = validateScore(examScore, 60, 'Exam Score');
+
+        const totalCA = finalTestScore + finalNoteScore + finalAssignScore;
+        const totalScore = totalCA + finalExamScore;
+        const { grade, remark } = await calculateGrade(totalScore);
+
+        // Find existing record
+        const existing = await ContinuousAssessment.findOne({
+            studentId,
+            classId,
+            subjectId,
+            termId,
+            sessionId
+        });
+
+        let assessment;
+        let action;
+
+        if (existing) {
+            // Update existing
+            existing.testScore = finalTestScore;
+            existing.noteTakingScore = finalNoteScore;
+            existing.assignmentScore = finalAssignScore;
+            existing.totalCA = totalCA;
+            existing.examScore = finalExamScore;
+            existing.totalScore = totalScore;
+            existing.grade = grade;
+            existing.remark = remark;
+
+            // Optionally update teacher
+            if (teacherId) {
+                existing.teacherId = teacherId;
+            }
+
+            // Handle status
+            if (status === 'approved') {
+                existing.status = 'approved';
+                existing.approvedBy = req.user.id;
+                existing.approvedAt = new Date();
+            } else if (status) {
+                existing.status = status;
+                if (status === 'draft' && existing.status === 'approved') {
+                    existing.approvedBy = undefined;
+                    existing.approvedAt = undefined;
+                }
+            }
+
+            await existing.save();
+            assessment = existing;
+            action = 'updated';
+        } else {
+            // Create new
+            const finalStatus = status || 'draft';
+            const newAssessment = new ContinuousAssessment({
+                studentId,
+                classId,
+                subjectId,
+                termId,
+                sessionId,
+                teacherId: teacherId || null,
+                testScore: finalTestScore,
+                noteTakingScore: finalNoteScore,
+                assignmentScore: finalAssignScore,
+                totalCA,
+                examScore: finalExamScore,
+                totalScore,
+                grade,
+                remark,
+                status: finalStatus
+            });
+
+            if (finalStatus === 'approved') {
+                newAssessment.approvedBy = req.user.id;
+                newAssessment.approvedAt = new Date();
+            }
+
+            await newAssessment.save();
+            assessment = newAssessment;
+            action = 'created';
+        }
+
+        // Populate for response
+        await assessment.populate([
+            'studentId',
+            'classId',
+            'subjectId',
+            'termId',
+            'sessionId',
+            'teacherId',
+            'approvedBy'
+        ]);
+
+        console.log(`[ADMIN UPSERT CA] ${action.toUpperCase()} CA for student ${student.firstName} ${student.lastName}, subject ${subject.name}`);
+
+        res.status(action === 'created' ? 201 : 200).json({
+            success: true,
+            message: `Assessment ${action} successfully.`,
+            data: {
+                id: assessment._id,
+                action,
+                studentId: assessment.studentId?._id,
+                studentName: assessment.studentId ? `${assessment.studentId.firstName} ${assessment.studentId.lastName}` : 'Unknown',
+                admissionNumber: assessment.studentId?.admissionNumber,
+                classId: assessment.classId?._id,
+                className: assessment.classId ? `${assessment.classId.name} ${assessment.classId.section || ''}`.trim() : 'N/A',
+                subjectId: assessment.subjectId?._id,
+                subjectName: assessment.subjectId?.name || 'Unknown',
+                termName: assessment.termId?.name || 'Unknown',
+                sessionName: assessment.sessionId?.name || 'Unknown',
+                testScore: assessment.testScore,
+                noteTakingScore: assessment.noteTakingScore,
+                assignmentScore: assessment.assignmentScore,
+                totalCA: assessment.totalCA,
+                examScore: assessment.examScore,
+                totalScore: assessment.totalScore,
+                grade: assessment.grade,
+                remark: assessment.remark,
+                status: assessment.status,
+                approvedBy: assessment.approvedBy?.name || null,
+                updatedAt: assessment.updatedAt
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN UPSERT CA] Error:', error);
+        if (error.code === 11000) {
+            return res.status(400).json({
+                success: false,
+                message: 'An assessment already exists for this student/subject/term/session combination. Use PUT /admin/ca/:id/edit-scores instead.'
+            });
+        }
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// POST - Bulk edit multiple students' scores at once
+// Endpoint: POST /admin/ca/bulk-edit-scores
+// Body: { 
+//   termId, sessionId, classId, subjectId,
+//   edits: [
+//     { studentId, testScore?, noteTakingScore?, assignmentScore?, examScore?, status? },
+//     ...
+//   ]
+// }
+// ─────────────────────────────────────────────────────────────
+app.post('/admin/ca/bulk-edit-scores', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { termId, sessionId, classId, subjectId, edits, approveAfterEdit } = req.body;
+
+        // Validate required fields
+        if (!termId || !sessionId || !subjectId || !edits || !Array.isArray(edits)) {
+            return res.status(400).json({
+                success: false,
+                message: 'termId, sessionId, subjectId, and edits array are required.'
+            });
+        }
+
+        if (edits.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'edits array cannot be empty.'
+            });
+        }
+
+        if (edits.length > 200) {
+            return res.status(400).json({
+                success: false,
+                message: 'Maximum 200 edits per request.'
+            });
+        }
+
+        // Validate ObjectIds
+        for (const [name, id] of Object.entries({ termId, sessionId, subjectId })) {
+            if (!mongoose.Types.ObjectId.isValid(id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Invalid ${name} format.`
+                });
+            }
+        }
+
+        // Score validation helper
+        const validateScore = (score, max) => {
+            if (score === undefined || score === null) return null;
+            const num = Number(score);
+            if (isNaN(num) || num < 0 || num > max) return undefined; // undefined = invalid
+            return Math.round(num * 100) / 100;
+        };
+
+        const results = [];
+        const errors = [];
+        let created = 0;
+        let updated = 0;
+        let failed = 0;
+
+        for (let i = 0; i < edits.length; i++) {
+            const edit = edits[i];
+
+            if (!edit.studentId) {
+                errors.push({ index: i, message: 'studentId is required.' });
+                failed++;
+                continue;
+            }
+
+            if (!mongoose.Types.ObjectId.isValid(edit.studentId)) {
+                errors.push({ index: i, studentId: edit.studentId, message: 'Invalid studentId format.' });
+                failed++;
+                continue;
+            }
+
+            // Validate scores
+            const testScore = validateScore(edit.testScore, 20);
+            const noteScore = validateScore(edit.noteTakingScore, 10);
+            const assignScore = validateScore(edit.assignmentScore, 10);
+            const examScore = validateScore(edit.examScore, 60);
+
+            if (edit.testScore !== undefined && testScore === undefined) {
+                errors.push({ index: i, studentId: edit.studentId, message: 'testScore must be between 0 and 20.' });
+                failed++;
+                continue;
+            }
+            if (edit.noteTakingScore !== undefined && noteScore === undefined) {
+                errors.push({ index: i, studentId: edit.studentId, message: 'noteTakingScore must be between 0 and 10.' });
+                failed++;
+                continue;
+            }
+            if (edit.assignmentScore !== undefined && assignScore === undefined) {
+                errors.push({ index: i, studentId: edit.studentId, message: 'assignmentScore must be between 0 and 10.' });
+                failed++;
+                continue;
+            }
+            if (edit.examScore !== undefined && examScore === undefined) {
+                errors.push({ index: i, studentId: edit.studentId, message: 'examScore must be between 0 and 60.' });
+                failed++;
+                continue;
+            }
+
+            try {
+                // Determine classId for this student
+                const studentClassId = classId || (await Student.findById(edit.studentId).select('classId')).classId;
+
+                if (!studentClassId) {
+                    errors.push({ index: i, studentId: edit.studentId, message: 'Student is not assigned to any class.' });
+                    failed++;
+                    continue;
+                }
+
+                // Find or create assessment
+                const existing = await ContinuousAssessment.findOne({
+                    studentId: edit.studentId,
+                    classId: studentClassId,
+                    subjectId,
+                    termId,
+                    sessionId
+                });
+
+                const finalTestScore = testScore !== null ? testScore : (existing?.testScore || 0);
+                const finalNoteScore = noteScore !== null ? noteScore : (existing?.noteTakingScore || 0);
+                const finalAssignScore = assignScore !== null ? assignScore : (existing?.assignmentScore || 0);
+                const finalExamScore = examScore !== null ? examScore : (existing?.examScore || 0);
+
+                const totalCA = finalTestScore + finalNoteScore + finalAssignScore;
+                const totalScore = totalCA + finalExamScore;
+                const { grade, remark } = await calculateGrade(totalScore);
+
+                const finalStatus = edit.status || (existing?.status || 'draft');
+
+                if (existing) {
+                    existing.testScore = finalTestScore;
+                    existing.noteTakingScore = finalNoteScore;
+                    existing.assignmentScore = finalAssignScore;
+                    existing.totalCA = totalCA;
+                    existing.examScore = finalExamScore;
+                    existing.totalScore = totalScore;
+                    existing.grade = grade;
+                    existing.remark = remark;
+                    existing.status = finalStatus;
+
+                    if (approveAfterEdit || finalStatus === 'approved') {
+                        existing.status = 'approved';
+                        existing.approvedBy = req.user.id;
+                        existing.approvedAt = new Date();
+                    }
+
+                    await existing.save();
+                    updated++;
+                    results.push({
+                        studentId: edit.studentId,
+                        action: 'updated',
+                        totalScore,
+                        grade
+                    });
+                } else {
+                    const newAssessment = new ContinuousAssessment({
+                        studentId: edit.studentId,
+                        classId: studentClassId,
+                        subjectId,
+                        termId,
+                        sessionId,
+                        testScore: finalTestScore,
+                        noteTakingScore: finalNoteScore,
+                        assignmentScore: finalAssignScore,
+                        totalCA,
+                        examScore: finalExamScore,
+                        totalScore,
+                        grade,
+                        remark,
+                        status: approveAfterEdit ? 'approved' : finalStatus
+                    });
+
+                    if (approveAfterEdit) {
+                        newAssessment.approvedBy = req.user.id;
+                        newAssessment.approvedAt = new Date();
+                    }
+
+                    await newAssessment.save();
+                    created++;
+                    results.push({
+                        studentId: edit.studentId,
+                        action: 'created',
+                        totalScore,
+                        grade
+                    });
+                }
+
+            } catch (err) {
+                errors.push({ index: i, studentId: edit.studentId, message: err.message });
+                failed++;
+            }
+        }
+
+        console.log(`[ADMIN BULK EDIT] Created: ${created}, Updated: ${updated}, Failed: ${failed}`);
+
+        res.json({
+            success: true,
+            message: `Bulk edit completed. Created: ${created}, Updated: ${updated}, Failed: ${failed}.`,
+            data: {
+                summary: { created, updated, failed, total: edits.length },
+                results,
+                errors: errors.length > 0 ? errors : undefined
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN BULK EDIT] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// GET - Search students by name or admission number (for admin UI)
+// Endpoint: GET /admin/students/search
+// Query: q (search query), limit
+// ─────────────────────────────────────────────────────────────
+app.get('/admin/students/search', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { q, limit = 20 } = req.query;
+
+        if (!q || q.trim().length < 2) {
+            return res.status(400).json({
+                success: false,
+                message: 'Search query must be at least 2 characters.'
+            });
+        }
+
+        const searchRegex = new RegExp(q.trim(), 'i');
+
+        const students = await Student.find({
+            isDeleted: { $ne: true },
+            $or: [
+                { firstName: searchRegex },
+                { lastName: searchRegex },
+                { admissionNumber: searchRegex }
+            ]
+        })
+            .populate('classId', 'name level section')
+            .select('firstName lastName admissionNumber gender classId')
+            .sort({ lastName: 1, firstName: 1 })
+            .limit(parseInt(limit));
+
+        res.json({
+            success: true,
+            data: students.map(s => ({
+                _id: s._id,
+                firstName: s.firstName,
+                lastName: s.lastName,
+                admissionNumber: s.admissionNumber,
+                gender: s.gender,
+                classId: s.classId?._id,
+                className: s.classId ? `${s.classId.name} ${s.classId.section || ''}`.trim() : 'Not Assigned',
+                classLevel: s.classId?.level || ''
+            })),
+            meta: {
+                query: q,
+                resultCount: students.length
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN STUDENT SEARCH] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// DELETE - Delete a CA record (admin override - can delete approved)
+// Endpoint: DELETE /admin/ca/:assessmentId/force-delete
+// ─────────────────────────────────────────────────────────────
+app.delete('/admin/ca/:assessmentId/force-delete', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { assessmentId } = req.params;
+
+        if (!mongoose.Types.ObjectId.isValid(assessmentId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid assessment ID format.'
+            });
+        }
+
+        const assessment = await ContinuousAssessment.findById(assessmentId)
+            .populate('studentId', 'firstName lastName admissionNumber')
+            .populate('subjectId', 'name');
+
+        if (!assessment) {
+            return res.status(404).json({
+                success: false,
+                message: 'Assessment record not found.'
+            });
+        }
+
+        const studentName = assessment.studentId
+            ? `${assessment.studentId.firstName} ${assessment.studentId.lastName}`
+            : 'Unknown';
+        const subjectName = assessment.subjectId?.name || 'Unknown';
+
+        await ContinuousAssessment.findByIdAndDelete(assessmentId);
+
+        console.log(`[ADMIN FORCE DELETE] Deleted CA for ${studentName}, subject: ${subjectName}`);
+
+        res.json({
+            success: true,
+            message: `Assessment record deleted for ${studentName} (${subjectName}).`,
+            data: {
+                deletedId: assessmentId,
+                studentName,
+                subjectName
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN FORCE DELETE] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// GET - Get all subjects a student has scores for (across all classes/terms)
+// Endpoint: GET /admin/students/:studentId/all-subject-scores
+// Query: termId, sessionId (optional - if not provided, returns all)
+// ─────────────────────────────────────────────────────────────
+app.get('/admin/students/:studentId/all-subject-scores', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { studentId } = req.params;
+        const { termId, sessionId } = req.query;
+
+        if (!mongoose.Types.ObjectId.isValid(studentId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid student ID format.'
+            });
+        }
+
+        const student = await Student.findOne({
+            _id: studentId,
+            isDeleted: { $ne: true }
+        }).select('firstName lastName admissionNumber classId');
+
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found.'
+            });
+        }
+
+        const query = {
+            studentId: new mongoose.Types.ObjectId(studentId),
+            isActive: true
+        };
+
+        if (termId) query.termId = termId;
+        if (sessionId) query.sessionId = sessionId;
+
+        const assessments = await ContinuousAssessment.find(query)
+            .populate('classId', 'name level section session')
+            .populate('subjectId', 'name code')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name')
+            .populate('teacherId', 'firstName lastName')
+            .sort({ 'sessionId.name': -1, 'termId.name': -1, 'subjectId.name': 1 });
+
+        // Group by term/session for organized view
+        const groupedByTermSession = {};
+
+        assessments.forEach(a => {
+            const termKey = a.termId?._id?.toString() || 'unknown';
+            const sessionKey = a.sessionId?._id?.toString() || 'unknown';
+            const groupKey = `${termKey}::${sessionKey}`;
+
+            if (!groupedByTermSession[groupKey]) {
+                groupedByTermSession[groupKey] = {
+                    termId: a.termId?._id,
+                    termName: a.termId?.name || 'Unknown',
+                    sessionId: a.sessionId?._id,
+                    sessionName: a.sessionId?.name || 'Unknown',
+                    subjects: [],
+                    totalScore: 0,
+                    subjectCount: 0
+                };
+            }
+
+            groupedByTermSession[groupKey].subjects.push({
+                id: a._id,
+                classId: a.classId?._id,
+                className: a.classId ? `${a.classId.name} ${a.classId.section || ''}`.trim() : 'N/A',
+                subjectId: a.subjectId?._id,
+                subjectName: a.subjectId?.name || 'Unknown',
+                subjectCode: a.subjectId?.code || '',
+                teacherName: a.teacherId ? `${a.teacherId.firstName} ${a.teacherId.lastName}` : 'N/A',
+                testScore: a.testScore || 0,
+                noteTakingScore: a.noteTakingScore || 0,
+                assignmentScore: a.assignmentScore || 0,
+                totalCA: a.totalCA || 0,
+                examScore: a.examScore || 0,
+                totalScore: a.totalScore || 0,
+                grade: a.grade || '',
+                status: a.status
+            });
+
+            if (a.totalScore > 0) {
+                groupedByTermSession[groupKey].totalScore += a.totalScore;
+                groupedByTermSession[groupKey].subjectCount++;
+            }
+        });
+
+        // Calculate averages for each group
+        Object.values(groupedByTermSession).forEach(group => {
+            group.averageScore = group.subjectCount > 0
+                ? Math.round((group.totalScore / group.subjectCount) * 100) / 100
+                : 0;
+        });
+
+        // Sort groups by term/session name descending (most recent first)
+        const sortedGroups = Object.values(groupedByTermSession).sort((a, b) => {
+            if (a.sessionName !== b.sessionName) return b.sessionName.localeCompare(a.sessionName);
+            return b.termName.localeCompare(a.termName);
+        });
+
+        res.json({
+            success: true,
+            data: {
+                student: {
+                    _id: student._id,
+                    firstName: student.firstName,
+                    lastName: student.lastName,
+                    admissionNumber: student.admissionNumber,
+                    currentClassId: student.classId
+                },
+                termSessions: sortedGroups,
+                totalAssessments: assessments.length
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN ALL SUBJECT SCORES] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+
+// ===================================================================
+// *** END OF ADMIN STUDENT SCORES MANAGEMENT ***
+// ===================================================================
 // ===================================================================
 // *** END OF CLEAR APPROVAL STATUS ROUTES ***
 // ===================================================================
