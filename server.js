@@ -12115,6 +12115,7 @@ app.put('/teacher-comments/:id/unapprove', authenticateToken, validateObjectId, 
 });
 
 // POST - Bulk re-approve assessments (admin only)
+// POST - Bulk re-approve assessments (admin only)
 app.post('/continuous-assessments/bulk/reapprove', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'admin') {
@@ -12145,7 +12146,7 @@ app.post('/continuous-assessments/bulk/reapprove', authenticateToken, async (req
         // Find all valid, non-approved assessments
         const assessments = await ContinuousAssessment.find({
             _id: { $in: validIds },
-            status: { $ne: 'approved' }  // Only approve non-approved ones
+            status: { $ne: 'approved' }
         });
 
         if (assessments.length === 0) {
@@ -12178,7 +12179,7 @@ app.post('/continuous-assessments/bulk/reapprove', authenticateToken, async (req
             data: {
                 requested: ids.length,
                 validIds: validIds.length,
-                approved: result.modifiedCount
+                recordsAffected: result.modifiedCount  // ✅ CHANGED from 'approved' to 'recordsAffected'
             }
         });
     } catch (error) {
@@ -14556,612 +14557,6 @@ app.get('/admin/ca/assessments', authenticateToken, async (req, res) => {
 // Endpoint: PATCH /admin/ca/clear-approval-status
 // Body: { classId, subjectId, termId?, sessionId?, resetTo? }
 // ===================================================================
-app.patch('/admin/ca/clear-approval-status', authenticateToken, async (req, res) => {
-    try {
-        // ========== 1. AUTHORIZATION CHECK ==========
-        if (req.user.role !== 'admin') {
-            return res.status(403).json({
-                success: false,
-                message: 'Access denied. Admin role required.'
-            });
-        }
-
-        const { classId, subjectId, termId, sessionId, resetTo } = req.body;
-
-        // ========== 2. VALIDATE REQUIRED FIELDS ==========
-        if (!classId) {
-            return res.status(400).json({
-                success: false,
-                message: 'classId is required.'
-            });
-        }
-
-        if (!subjectId) {
-            return res.status(400).json({
-                success: false,
-                message: 'subjectId is required.'
-            });
-        }
-
-        // Validate ObjectId formats
-        if (!mongoose.Types.ObjectId.isValid(classId)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid classId format.'
-            });
-        }
-
-        if (!mongoose.Types.ObjectId.isValid(subjectId)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid subjectId format.'
-            });
-        }
-
-        // Validate optional ObjectId formats
-        if (termId && !mongoose.Types.ObjectId.isValid(termId)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid termId format.'
-            });
-        }
-
-        if (sessionId && !mongoose.Types.ObjectId.isValid(sessionId)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid sessionId format.'
-            });
-        }
-
-        // Validate resetTo value
-        const validStatuses = ['draft', 'submitted'];
-        const targetStatus = resetTo || 'draft';
-
-        if (!validStatuses.includes(targetStatus)) {
-            return res.status(400).json({
-                success: false,
-                message: `Invalid resetTo value. Must be one of: ${validStatuses.join(', ')}`
-            });
-        }
-
-        // ========== 3. VALIDATE CLASS AND SUBJECT EXIST ==========
-        const [classExists, subjectExists] = await Promise.all([
-            Class.findById(classId),
-            Subject.findById(subjectId)
-        ]);
-
-        if (!classExists) {
-            return res.status(404).json({
-                success: false,
-                message: 'Class not found.'
-            });
-        }
-
-        if (!subjectExists) {
-            return res.status(404).json({
-                success: false,
-                message: 'Subject not found.'
-            });
-        }
-
-        // ========== 4. BUILD QUERY ==========
-        const query = {
-            classId: new mongoose.Types.ObjectId(classId),
-            subjectId: new mongoose.Types.ObjectId(subjectId),
-            status: 'approved', // Only clear approved records
-            isActive: true
-        };
-
-        // Add optional filters
-        if (termId) {
-            query.termId = new mongoose.Types.ObjectId(termId);
-        }
-
-        if (sessionId) {
-            query.sessionId = new mongoose.Types.ObjectId(sessionId);
-        }
-
-        // ========== 5. COUNT MATCHING RECORDS FIRST ==========
-        const countBefore = await ContinuousAssessment.countDocuments(query);
-
-        if (countBefore === 0) {
-            return res.status(404).json({
-                success: false,
-                message: 'No approved CA records found for the selected class and subject.',
-                data: {
-                    classId,
-                    subjectId,
-                    termId: termId || null,
-                    sessionId: sessionId || null,
-                    recordsAffected: 0
-                }
-            });
-        }
-
-        // ========== 6. PERFORM THE UPDATE ==========
-        // Use $unset to remove approvedBy and approvedAt, $set to change status
-        const updateResult = await ContinuousAssessment.updateMany(
-            query,
-            {
-                $set: { status: targetStatus },
-                $unset: { approvedBy: 1, approvedAt: 1 }
-            }
-        );
-
-        // ========== 7. VERIFY UPDATE ==========
-        const countAfter = await ContinuousAssessment.countDocuments({
-            classId: new mongoose.Types.ObjectId(classId),
-            subjectId: new mongoose.Types.ObjectId(subjectId),
-            status: targetStatus,
-            isActive: true
-        });
-
-        // ========== 8. GET CLASS AND SUBJECT DETAILS FOR RESPONSE ==========
-        const className = `${classExists.name} ${classExists.section || ''}`.trim();
-        const subjectName = subjectExists.name;
-
-        // ========== 9. LOG ACTION ==========
-        console.log(`[CLEAR CA APPROVAL] Admin ${req.user.id} cleared approval for:`);
-        console.log(`  - Class: ${className} (${classId})`);
-        console.log(`  - Subject: ${subjectName} (${subjectId})`);
-        console.log(`  - Term: ${termId || 'All terms'}`);
-        console.log(`  - Session: ${sessionId || 'All sessions'}`);
-        console.log(`  - Reset to: ${targetStatus}`);
-        console.log(`  - Records affected: ${updateResult.modifiedCount}`);
-
-        // ========== 10. SEND RESPONSE ==========
-        res.json({
-            success: true,
-            message: `Successfully cleared approval status for ${updateResult.modifiedCount} CA record(s).`,
-            data: {
-                classInfo: {
-                    id: classExists._id,
-                    name: className,
-                    level: classExists.level
-                },
-                subjectInfo: {
-                    id: subjectExists._id,
-                    name: subjectName,
-                    code: subjectExists.code
-                },
-                filters: {
-                    classId,
-                    subjectId,
-                    termId: termId || null,
-                    sessionId: sessionId || null
-                },
-                result: {
-                    recordsFound: countBefore,
-                    recordsAffected: updateResult.modifiedCount,
-                    resetTo: targetStatus,
-                    nowInStatus: countAfter
-                }
-            }
-        });
-
-    } catch (error) {
-        console.error('[CLEAR CA APPROVAL] Error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Internal server error',
-            error: error.message
-        });
-    }
-});
-
-// GET - Get classes with approved CA for dropdown selection
-// Endpoint: GET /admin/ca/classes-with-approved
-// Query: termId, sessionId
-// ===================================================================
-app.get('/admin/ca/classes-with-approved', authenticateToken, async (req, res) => {
-    try {
-        if (req.user.role !== 'admin') {
-            return res.status(403).json({
-                success: false,
-                message: 'Access denied. Admin role required.'
-            });
-        }
-
-        const { termId, sessionId } = req.query;
-
-        // Build match query
-        const matchQuery = {
-            status: 'approved',
-            isActive: true
-        };
-
-        if (termId && mongoose.Types.ObjectId.isValid(termId)) {
-            matchQuery.termId = new mongoose.Types.ObjectId(termId);
-        }
-        if (sessionId && mongoose.Types.ObjectId.isValid(sessionId)) {
-            matchQuery.sessionId = new mongoose.Types.ObjectId(sessionId);
-        }
-
-        // Aggregate to get unique classes with approved CA
-        const classesWithApproved = await ContinuousAssessment.aggregate([
-            { $match: matchQuery },
-            {
-                $group: {
-                    _id: '$classId',
-                    totalApproved: { $sum: 1 },
-                    uniqueSubjects: { $addToSet: '$subjectId' }
-                }
-            },
-            { $sort: { totalApproved: -1 } }
-        ]);
-
-        if (classesWithApproved.length === 0) {
-            return res.json({
-                success: true,
-                data: [],
-                message: 'No classes with approved CA records found.'
-            });
-        }
-
-        // Populate class details
-        const classIds = classesWithApproved.map(c => c._id);
-        const classes = await Class.find({ _id: { $in: classIds }, isActive: true })
-            .select('name level section session')
-            .sort({ name: 1, section: 1 });
-
-        // Build response
-        const responseData = classes.map(cls => {
-            const matchedClass = classesWithApproved.find(c => c._id.toString() === cls._id.toString());
-            return {
-                classId: cls._id,
-                className: `${cls.name} ${cls.section || ''}`.trim(),
-                classLevel: cls.level,
-                classSession: cls.session,
-                approvedRecords: matchedClass ? matchedClass.totalApproved : 0,
-                uniqueSubjects: matchedClass ? matchedClass.uniqueSubjects.length : 0
-            };
-        });
-
-        res.json({
-            success: true,
-            data: responseData,
-            meta: {
-                totalClasses: responseData.length,
-                filters: {
-                    termId: termId || null,
-                    sessionId: sessionId || null
-                }
-            }
-        });
-
-    } catch (error) {
-        console.error('[CLASSES WITH APPROVED] Error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Internal server error',
-            error: error.message
-        });
-    }
-});
-
-// GET - Get subjects with approved CA for a specific class
-// Endpoint: GET /admin/ca/classes/:classId/subjects-with-approved
-// Query: termId, sessionId
-// ===================================================================
-app.get('/admin/ca/classes/:classId/subjects-with-approved', authenticateToken, async (req, res) => {
-    try {
-        if (req.user.role !== 'admin') {
-            return res.status(403).json({
-                success: false,
-                message: 'Access denied. Admin role required.'
-            });
-        }
-
-        const { classId } = req.params;
-        const { termId, sessionId } = req.query;
-
-        // Validate classId
-        if (!mongoose.Types.ObjectId.isValid(classId)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid classId format.'
-            });
-        }
-
-        // Verify class exists
-        const classExists = await Class.findById(classId);
-        if (!classExists) {
-            return res.status(404).json({
-                success: false,
-                message: 'Class not found.'
-            });
-        }
-
-        // Build match query
-        const matchQuery = {
-            classId: new mongoose.Types.ObjectId(classId),
-            status: 'approved',
-            isActive: true
-        };
-
-        if (termId && mongoose.Types.ObjectId.isValid(termId)) {
-            matchQuery.termId = new mongoose.Types.ObjectId(termId);
-        }
-        if (sessionId && mongoose.Types.ObjectId.isValid(sessionId)) {
-            matchQuery.sessionId = new mongoose.Types.ObjectId(sessionId);
-        }
-
-        // Aggregate to get unique subjects with approved CA
-        const subjectsWithApproved = await ContinuousAssessment.aggregate([
-            { $match: matchQuery },
-            {
-                $group: {
-                    _id: '$subjectId',
-                    totalApproved: { $sum: 1 },
-                    uniqueStudents: { $addToSet: '$studentId' },
-                    teachers: { $addToSet: '$teacherId' }
-                }
-            },
-            { $sort: { totalApproved: -1 } }
-        ]);
-
-        if (subjectsWithApproved.length === 0) {
-            return res.json({
-                success: true,
-                data: [],
-                message: `No subjects with approved CA records found for ${classExists.name} ${classExists.section || ''}.`
-            });
-        }
-
-        // Populate subject details
-        const subjectIds = subjectsWithApproved.map(s => s._id);
-        const subjects = await Subject.find({ _id: { $in: subjectIds } })
-            .select('name code classLevel')
-            .sort({ name: 1 });
-
-        // Populate teacher names for context
-        const teacherIds = [...new Set(subjectsWithApproved.flatMap(s => s.teachers || []))];
-        const teachers = await Teacher.find({ _id: { $in: teacherIds } })
-            .select('firstName lastName');
-        const teacherMap = {};
-        teachers.forEach(t => {
-            teacherMap[t._id.toString()] = `${t.firstName} ${t.lastName}`;
-        });
-
-        // Build response
-        const responseData = subjects.map(sub => {
-            const matchedSubject = subjectsWithApproved.find(s => s._id.toString() === sub._id.toString());
-            const teacherList = (matchedSubject?.teachers || [])
-                .map(tId => teacherMap[tId.toString()] || 'Unknown')
-                .filter((name, index, self) => self.indexOf(name) === index);
-
-            return {
-                subjectId: sub._id,
-                subjectName: sub.name,
-                subjectCode: sub.code,
-                classLevel: sub.classLevel,
-                approvedRecords: matchedSubject ? matchedSubject.totalApproved : 0,
-                uniqueStudents: matchedSubject ? matchedSubject.uniqueStudents.length : 0,
-                teachers: teacherList
-            };
-        });
-
-        res.json({
-            success: true,
-            data: responseData,
-            meta: {
-                className: `${classExists.name} ${classExists.section || ''}`.trim(),
-                classId: classExists._id,
-                totalSubjects: responseData.length,
-                filters: {
-                    termId: termId || null,
-                    sessionId: sessionId || null
-                }
-            }
-        });
-
-    } catch (error) {
-        console.error('[SUBJECTS WITH APPROVED] Error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Internal server error',
-            error: error.message
-        });
-    }
-});
-
-// ===================================================================
-// *** ADMIN CA APPROVAL MANAGEMENT ROUTES ***
-// ===================================================================
-
-// GET - Get classes with approved CA for dropdown selection
-app.get('/admin/ca/classes-with-approved', authenticateToken, async (req, res) => {
-    try {
-        if (req.user.role !== 'admin') {
-            return res.status(403).json({
-                success: false,
-                message: 'Access denied. Admin role required.'
-            });
-        }
-
-        const { termId, sessionId } = req.query;
-
-        // Build match query
-        const matchQuery = {
-            status: 'approved',
-            isActive: true
-        };
-
-        if (termId && mongoose.Types.ObjectId.isValid(termId)) {
-            matchQuery.termId = new mongoose.Types.ObjectId(termId);
-        }
-        if (sessionId && mongoose.Types.ObjectId.isValid(sessionId)) {
-            matchQuery.sessionId = new mongoose.Types.ObjectId(sessionId);
-        }
-
-        // Aggregate to get unique classes with approved CA
-        const classesWithApproved = await ContinuousAssessment.aggregate([
-            { $match: matchQuery },
-            {
-                $group: {
-                    _id: '$classId',
-                    totalApproved: { $sum: 1 },
-                    uniqueSubjects: { $addToSet: '$subjectId' },
-                    uniqueStudents: { $addToSet: '$studentId' }
-                }
-            },
-            { $sort: { totalApproved: -1 } }
-        ]);
-
-        if (classesWithApproved.length === 0) {
-            return res.json({
-                success: true,
-                data: [],
-                message: 'No classes with approved CA records found.'
-            });
-        }
-
-        // Populate class details
-        const classIds = classesWithApproved.map(c => c._id);
-        const classes = await Class.find({ _id: { $in: classIds }, isActive: true })
-            .select('name level section session')
-            .sort({ name: 1, section: 1 });
-
-        // Build response
-        const responseData = classes.map(cls => {
-            const matchedClass = classesWithApproved.find(c => c._id.toString() === cls._id.toString());
-            return {
-                classId: cls._id,
-                className: `${cls.name} ${cls.section || ''}`.trim(),
-                classLevel: cls.level,
-                classSession: cls.session,
-                approvedRecords: matchedClass ? matchedClass.totalApproved : 0,
-                uniqueSubjects: matchedClass ? matchedClass.uniqueSubjects.length : 0,
-                uniqueStudents: matchedClass ? matchedClass.uniqueStudents.length : 0
-            };
-        });
-
-        res.json({
-            success: true,
-            data: responseData
-        });
-
-    } catch (error) {
-        console.error('[CLASSES WITH APPROVED] Error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Internal server error',
-            error: error.message
-        });
-    }
-});
-
-// GET - Get subjects with approved CA for a specific class
-app.get('/admin/ca/classes/:classId/subjects-with-approved', authenticateToken, async (req, res) => {
-    try {
-        if (req.user.role !== 'admin') {
-            return res.status(403).json({
-                success: false,
-                message: 'Access denied. Admin role required.'
-            });
-        }
-
-        const { classId } = req.params;
-        const { termId, sessionId } = req.query;
-
-        if (!mongoose.Types.ObjectId.isValid(classId)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid classId format.'
-            });
-        }
-
-        const classExists = await Class.findById(classId);
-        if (!classExists) {
-            return res.status(404).json({
-                success: false,
-                message: 'Class not found.'
-            });
-        }
-
-        const matchQuery = {
-            classId: new mongoose.Types.ObjectId(classId),
-            status: 'approved',
-            isActive: true
-        };
-
-        if (termId && mongoose.Types.ObjectId.isValid(termId)) {
-            matchQuery.termId = new mongoose.Types.ObjectId(termId);
-        }
-        if (sessionId && mongoose.Types.ObjectId.isValid(sessionId)) {
-            matchQuery.sessionId = new mongoose.Types.ObjectId(sessionId);
-        }
-
-        const subjectsWithApproved = await ContinuousAssessment.aggregate([
-            { $match: matchQuery },
-            {
-                $group: {
-                    _id: '$subjectId',
-                    totalApproved: { $sum: 1 },
-                    uniqueStudents: { $addToSet: '$studentId' },
-                    teachers: { $addToSet: '$teacherId' }
-                }
-            },
-            { $sort: { totalApproved: -1 } }
-        ]);
-
-        if (subjectsWithApproved.length === 0) {
-            return res.json({
-                success: true,
-                data: [],
-                message: `No subjects with approved CA found for ${classExists.name} ${classExists.section || ''}.`
-            });
-        }
-
-        const subjectIds = subjectsWithApproved.map(s => s._id);
-        const subjects = await Subject.find({ _id: { $in: subjectIds } })
-            .select('name code classLevel')
-            .sort({ name: 1 });
-
-        const teacherIds = [...new Set(subjectsWithApproved.flatMap(s => s.teachers || []))];
-        const teachers = await Teacher.find({ _id: { $in: teacherIds } })
-            .select('firstName lastName');
-        const teacherMap = {};
-        teachers.forEach(t => {
-            teacherMap[t._id.toString()] = `${t.firstName} ${t.lastName}`;
-        });
-
-        const responseData = subjects.map(sub => {
-            const matchedSubject = subjectsWithApproved.find(s => s._id.toString() === sub._id.toString());
-            const teacherList = (matchedSubject?.teachers || [])
-                .map(tId => teacherMap[tId.toString()] || 'Unknown')
-                .filter((name, index, self) => self.indexOf(name) === index);
-
-            return {
-                subjectId: sub._id,
-                subjectName: sub.name,
-                subjectCode: sub.code,
-                classLevel: sub.classLevel,
-                approvedRecords: matchedSubject ? matchedSubject.totalApproved : 0,
-                uniqueStudents: matchedSubject ? matchedSubject.uniqueStudents.length : 0,
-                teachers: teacherList
-            };
-        });
-
-        res.json({
-            success: true,
-            data: responseData,
-            meta: {
-                className: `${classExists.name} ${classExists.section || ''}`.trim(),
-                classId: classExists._id
-            }
-        });
-
-    } catch (error) {
-        console.error('[SUBJECTS WITH APPROVED] Error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Internal server error',
-            error: error.message
-        });
-    }
-});
-
 // ===================================================================
 // *** MAIN ENDPOINT: CLEAR APPROVAL STATUS ***
 // ===================================================================
@@ -15325,7 +14720,8 @@ app.patch('/admin/ca/clear-approval-status', authenticateToken, async (req, res)
                 result: {
                     recordsFound: countBefore,
                     recordsAffected: updateResult.modifiedCount,
-                    resetTo: targetStatus
+                    resetTo: targetStatus,
+                    nowInStatus: countAfter  // ✅ ADDED - matches frontend expectation
                 }
             }
         });
@@ -15339,6 +14735,245 @@ app.patch('/admin/ca/clear-approval-status', authenticateToken, async (req, res)
         });
     }
 });
+// GET - Get classes with approved CA for dropdown selection
+// Endpoint: GET /admin/ca/classes-with-approved
+// Query: termId, sessionId
+// ===================================================================
+app.get('/admin/ca/classes-with-approved', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Admin role required.'
+            });
+        }
+
+        const { termId, sessionId } = req.query;
+
+        // Build match query
+        const matchQuery = {
+            status: 'approved',
+            isActive: true
+        };
+
+        if (termId && mongoose.Types.ObjectId.isValid(termId)) {
+            matchQuery.termId = new mongoose.Types.ObjectId(termId);
+        }
+        if (sessionId && mongoose.Types.ObjectId.isValid(sessionId)) {
+            matchQuery.sessionId = new mongoose.Types.ObjectId(sessionId);
+        }
+
+        // Aggregate to get unique classes with approved CA
+        const classesWithApproved = await ContinuousAssessment.aggregate([
+            { $match: matchQuery },
+            {
+                $group: {
+                    _id: '$classId',
+                    totalApproved: { $sum: 1 },
+                    uniqueSubjects: { $addToSet: '$subjectId' }
+                }
+            },
+            { $sort: { totalApproved: -1 } }
+        ]);
+
+        if (classesWithApproved.length === 0) {
+            return res.json({
+                success: true,
+                data: [],
+                message: 'No classes with approved CA records found.'
+            });
+        }
+
+        // Populate class details
+        const classIds = classesWithApproved.map(c => c._id);
+        const classes = await Class.find({ _id: { $in: classIds }, isActive: true })
+            .select('name level section session')
+            .sort({ name: 1, section: 1 });
+
+        // Build response
+        const responseData = classes.map(cls => {
+            const matchedClass = classesWithApproved.find(c => c._id.toString() === cls._id.toString());
+            return {
+                classId: cls._id,
+                className: `${cls.name} ${cls.section || ''}`.trim(),
+                classLevel: cls.level,
+                classSession: cls.session,
+                approvedRecords: matchedClass ? matchedClass.totalApproved : 0,
+                uniqueSubjects: matchedClass ? matchedClass.uniqueSubjects.length : 0
+            };
+        });
+
+        res.json({
+            success: true,
+            data: responseData,
+            meta: {
+                totalClasses: responseData.length,
+                filters: {
+                    termId: termId || null,
+                    sessionId: sessionId || null
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error('[CLASSES WITH APPROVED] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+
+// Endpoint: GET /admin/ca/classes/:classId/subjects-with-approved
+// ===================================================================
+// Query: termId, sessionId
+app.get('/admin/ca/classes/:classId/subjects-with-approved', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Admin role required.'
+            });
+        }
+
+        const { classId } = req.params;
+        const { termId, sessionId } = req.query;
+
+        // Validate classId
+        if (!mongoose.Types.ObjectId.isValid(classId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid classId format.'
+            });
+        }
+
+        // Verify class exists
+        const classExists = await Class.findById(classId);
+        if (!classExists) {
+            return res.status(404).json({
+                success: false,
+                message: 'Class not found.'
+            });
+        }
+
+        // Build match query
+        const matchQuery = {
+            classId: new mongoose.Types.ObjectId(classId),
+            status: 'approved',
+            isActive: true
+        };
+
+        if (termId && mongoose.Types.ObjectId.isValid(termId)) {
+            matchQuery.termId = new mongoose.Types.ObjectId(termId);
+        }
+        if (sessionId && mongoose.Types.ObjectId.isValid(sessionId)) {
+            matchQuery.sessionId = new mongoose.Types.ObjectId(sessionId);
+        }
+
+        // Aggregate to get unique subjects with approved CA
+        const subjectsWithApproved = await ContinuousAssessment.aggregate([
+            { $match: matchQuery },
+            {
+                $group: {
+                    _id: '$subjectId',
+                    totalApproved: { $sum: 1 },
+                    uniqueStudents: { $addToSet: '$studentId' },
+                    teachers: { $addToSet: '$teacherId' }
+                }
+            },
+            { $sort: { totalApproved: -1 } }
+        ]);
+
+        if (subjectsWithApproved.length === 0) {
+            return res.json({
+                success: true,
+                data: [],
+                meta: {
+                    className: `${classExists.name} ${classExists.section || ''}`.trim(),
+                    classId: classExists._id,
+                    totalSubjects: 0,  // ✅ ADDED
+                    filters: {         // ✅ ADDED
+                        termId: termId || null,
+                        sessionId: sessionId || null
+                    }
+                },
+                message: `No subjects with approved CA records found for ${classExists.name} ${classExists.section || ''}.`
+            });
+        }
+
+        // Populate subject details
+        const subjectIds = subjectsWithApproved.map(s => s._id);
+        const subjects = await Subject.find({ _id: { $in: subjectIds } })
+            .select('name code classLevel')
+            .sort({ name: 1 });
+
+        // Populate teacher names for context
+        const teacherIds = [...new Set(subjectsWithApproved.flatMap(s => s.teachers || []))];
+        const teachers = await Teacher.find({ _id: { $in: teacherIds } })
+            .select('firstName lastName');
+        const teacherMap = {};
+        teachers.forEach(t => {
+            teacherMap[t._id.toString()] = `${t.firstName} ${t.lastName}`;
+        });
+
+        // Build response
+        const responseData = subjects.map(sub => {
+            const matchedSubject = subjectsWithApproved.find(s => s._id.toString() === sub._id.toString());
+            const teacherList = (matchedSubject?.teachers || [])
+                .map(tId => teacherMap[tId.toString()] || 'Unknown')
+                .filter((name, index, self) => self.indexOf(name) === index);
+
+            return {
+                subjectId: sub._id,
+                subjectName: sub.name,
+                subjectCode: sub.code,
+                classLevel: sub.classLevel,
+                approvedRecords: matchedSubject ? matchedSubject.totalApproved : 0,
+                uniqueStudents: matchedSubject ? matchedSubject.uniqueStudents.length : 0,
+                teachers: teacherList
+            };
+        });
+
+        res.json({
+            success: true,
+            data: responseData,
+            meta: {
+                className: `${classExists.name} ${classExists.section || ''}`.trim(),
+                classId: classExists._id,
+                totalSubjects: responseData.length,  // ✅ ADDED
+                filters: {                             // ✅ ADDED
+                    termId: termId || null,
+                    sessionId: sessionId || null
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error('[SUBJECTS WITH APPROVED] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** ADMIN CA APPROVAL MANAGEMENT ROUTES ***
+// ===================================================================
+
+// GET - Get classes with approved CA for dropdown selection
+
+// GET - Get subjects with approved CA for a specific class
+
+// ===================================================================
+// *** MAIN ENDPOINT: CLEAR APPROVAL STATUS ***
+// ===================================================================
+
+// PATCH - Clear approval status for CA records by class and subject
+
 
 // PATCH - Clear approval by specific assessment IDs (bulk)
 app.patch('/admin/ca/clear-approval-status/by-ids', authenticateToken, async (req, res) => {
