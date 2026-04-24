@@ -752,6 +752,59 @@ const ResultAccessSchedule = mongoose.model('ResultAccessSchedule', resultAccess
 // *** ADMISSION NUMBER GENERATOR ***
 // ===================================================================
 
+
+// ===================================================================
+// *** CENTRALIZED TERM/SESSION RESOLVER ***
+// ===================================================================
+const resolveTermAndSession = async (termId, sessionId) => {
+    try {
+        let term = null;
+        let session = null;
+
+        // 1. Try specified termId first
+        if (termId && mongoose.Types.ObjectId.isValid(termId)) {
+            term = await Term.findById(termId).populate('session', 'name');
+        }
+
+        // 2. Fall back to active term
+        if (!term) {
+            term = await Term.findOne({ status: 'active', isActive: true }).populate('session', 'name');
+        }
+
+        // 3. Fall back to most recent term
+        if (!term) {
+            term = await Term.findOne({ isActive: true }).sort({ startDate: -1 }).populate('session', 'name');
+        }
+
+        // 4. Get session
+        if (sessionId && mongoose.Types.ObjectId.isValid(sessionId)) {
+            session = await Session.findById(sessionId);
+        }
+
+        // 5. Fall back to term's session
+        if (!session && term && term.session) {
+            session = term.session;
+        }
+
+        // 6. Fall back to most recent session
+        if (!session) {
+            session = await Session.findOne({ isActive: true }).sort({ name: -1 });
+        }
+
+        return {
+            term,
+            session,
+            termId: term ? term._id : null,
+            sessionId: session ? session._id : null,
+            termName: term ? term.name : null,
+            sessionName: session ? session.name : null
+        };
+    } catch (error) {
+        console.error('[RESOLVE TERM/SESSION] Error:', error);
+        return { term: null, session: null, termId: null, sessionId: null, termName: null, sessionName: null };
+    }
+};
+
 const generateAdmissionNumber = async () => {
     const currentYear = new Date().getFullYear();
     const prefix = 'DIS';
@@ -6539,6 +6592,104 @@ app.delete('/principal-comments/:id', authenticateToken, async (req, res) => {
 // *** END OF PRINCIPAL COMMENTS ROUTES ***
 // ===================================================================
 
+// ===================================================================
+// *** DIAGNOSTIC: CHECK CA ENTRIES ***
+// ===================================================================
+app.get('/debug/ca-entries', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Admin only.' });
+        }
+
+        const { teacherId, classId, subjectId, status } = req.query;
+
+        // Get all terms and sessions for context
+        const allTerms = await Term.find({ isActive: true }).sort({ startDate: -1 }).select('name status startDate endDate');
+        const allSessions = await Session.find({ isActive: true }).sort({ name: -1 }).select('name');
+        const activeTerm = await Term.findOne({ status: 'active', isActive: true });
+
+        // Build query
+        const query = {};
+        if (teacherId) query.teacherId = teacherId;
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (status) query.status = status;
+
+        // Get CA entries grouped by term/session
+        const entriesByTermSession = await ContinuousAssessment.aggregate([
+            { $match: query },
+            {
+                $group: {
+                    _id: {
+                        termId: '$termId',
+                        sessionId: '$sessionId',
+                        status: '$status'
+                    },
+                    count: { $sum: 1 },
+                    uniqueSubjects: { $addToSet: '$subjectId' },
+                    uniqueStudents: { $addToSet: '$studentId' },
+                    latestCreated: { $max: '$createdAt' },
+                    latestUpdated: { $max: '$updatedAt' }
+                }
+            },
+            { $sort: { latestUpdated: -1 } }
+        ]);
+
+        // Enrich with term/session names
+        const enrichedEntries = await Promise.all(entriesByTermSession.map(async (entry) => {
+            const term = entry._id.termId ? await Term.findById(entry._id.termId).select('name status') : null;
+            const session = entry._id.sessionId ? await Session.findById(entry._id.sessionId).select('name') : null;
+
+            return {
+                termId: entry._id.termId,
+                sessionId: entry._id.sessionId,
+                status: entry._id.status,
+                termName: term ? term.name : 'Unknown/Deleted',
+                termStatus: term ? term.status : 'N/A',
+                sessionName: session ? session.name : 'Unknown/Deleted',
+                count: entry.count,
+                uniqueSubjects: entry.uniqueSubjects ? entry.uniqueSubjects.length : 0,
+                uniqueStudents: entry.uniqueStudents ? entry.uniqueStudents.length : 0,
+                latestCreated: entry.latestCreated,
+                latestUpdated: entry.latestUpdated
+            };
+        }));
+
+        // Get total counts by status
+        const statusCounts = await ContinuousAssessment.aggregate([
+            { $match: query },
+            {
+                $group: {
+                    _id: '$status',
+                    count: { $sum: 1 }
+                }
+            }
+        ]);
+
+        res.json({
+            success: true,
+            data: {
+                activeTerm: activeTerm ? {
+                    id: activeTerm._id,
+                    name: activeTerm.name,
+                    status: activeTerm.status
+                } : null,
+                allTerms,
+                allSessions,
+                entriesByTermSession: enrichedEntries,
+                statusCounts: statusCounts.reduce((acc, item) => {
+                    acc[item._id] = item.count;
+                    return acc;
+                }, {})
+            }
+        });
+
+    } catch (error) {
+        console.error('[DEBUG CA ENTRIES] Error:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
+
 app.post('/student/tests/:testId/add-questions', authenticateToken, async (req, res) => {
     try {
         const { questions } = req.body;
@@ -8669,86 +8820,6 @@ app.get('/attendance/class/:classId/student-counts', authenticateToken, async (r
 // *** END OF STUDENT ATTENDANCE COUNTS ROUTE ***
 // ===================================================================
 
-// GET - Teacher's own CA submissions and their status
-app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
-    try {
-        if (req.user.role !== 'teacher') {
-            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
-        }
-
-        const { classId, subjectId, termId, sessionId, status } = req.query;
-
-        // Get teacher's assignments to filter valid combinations
-        const teacherAssignments = await TeacherAssignment.find({
-            teacher_id: req.user.id,
-            isActive: true
-        });
-
-        if (teacherAssignments.length === 0) {
-            return res.json({ success: true, data: [], message: 'No assignments found.' });
-        }
-
-        // Build query for class-subject combinations teacher is assigned to
-        const classSubjectCombinations = teacherAssignments.map(a => ({
-            classId: a.class_id,
-            subjectId: a.subject_id
-        }));
-
-        const orConditions = classSubjectCombinations.map(c => ({
-            classId: c.classId,
-            subjectId: c.subjectId
-        }));
-
-        const query = {
-            teacherId: req.user.id,
-            $or: orConditions
-        };
-
-        if (classId) query.classId = classId;
-        if (subjectId) query.subjectId = subjectId;
-        if (termId) query.termId = termId;
-        if (sessionId) query.sessionId = sessionId;
-        if (status) query.status = status;
-
-        const assessments = await ContinuousAssessment.find(query)
-            .populate('studentId', 'firstName lastName admissionNumber')
-            .populate('classId', 'name level section')
-            .populate('subjectId', 'name code')
-            .populate('termId', 'name')
-            .populate('sessionId', 'name')
-            .populate('approvedBy', 'name')
-            .sort({ createdAt: -1 });
-
-        // Group by class and subject for summary
-        const summary = {};
-        assessments.forEach(a => {
-            const key = `${a.classId._id}-${a.subjectId._id}`;
-            if (!summary[key]) {
-                summary[key] = {
-                    className: a.classId.name,
-                    classSection: a.classId.section,
-                    subjectName: a.subjectId.name,
-                    total: 0,
-                    draft: 0,
-                    submitted: 0,
-                    approved: 0
-                };
-            }
-            summary[key].total++;
-            summary[key][a.status]++;
-        });
-
-        res.json({
-            success: true,
-            data: assessments,
-            summary: Object.values(summary),
-            message: `Found ${assessments.length} assessment(s)`
-        });
-    } catch (error) {
-        console.error('[TEACHER CA SUBMISSIONS] Error:', error);
-        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
-    }
-});
 
 // DELETE - Delete draft CA (teacher's own only)
 app.delete('/teacher/ca/:id', authenticateToken, async (req, res) => {
@@ -9954,6 +10025,132 @@ app.post('/teacher/ca/push-test-results/:testId', authenticateToken, async (req,
     }
 });
 
+// GET - Teacher's own CA submissions and their status - FIXED
+app.get('/teacher-ca/submissions', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
+        }
+
+        const { classId, subjectId, termId, sessionId, status, page = 1, limit = 1000 } = req.query; // ✅ Increased limit from 100 to 1000
+
+        // Use centralized term/session resolver
+        const resolved = await resolveTermAndSession(termId, sessionId);
+
+        // Get teacher's assignments to filter valid combinations
+        const teacherAssignments = await TeacherAssignment.find({
+            teacher_id: req.user.id,
+            isActive: true
+        }).populate('class_id', 'name').populate('subject_id', 'name'); // ✅ Added populate for logging
+
+        if (teacherAssignments.length === 0) {
+            return res.json({ success: true, data: [], message: 'No assignments found.' });
+        }
+
+        // ✅ Determine final term and session IDs upfront
+        const finalTermId = (termId && mongoose.Types.ObjectId.isValid(termId)) 
+            ? new mongoose.Types.ObjectId(termId) 
+            : (resolved.termId ? new mongoose.Types.ObjectId(resolved.termId) : null);
+        
+        const finalSessionId = (sessionId && mongoose.Types.ObjectId.isValid(sessionId)) 
+            ? new mongoose.Types.ObjectId(sessionId) 
+            : (resolved.sessionId ? new mongoose.Types.ObjectId(resolved.sessionId) : null);
+
+        console.log(`[CA SUBMISSIONS] Term: ${resolved.termName} (${finalTermId}), Session: ${resolved.sessionName} (${finalSessionId})`);
+        console.log(`[CA SUBMISSIONS] Teacher has ${teacherAssignments.length} assignment(s)`);
+
+        // ✅ FIX: Build OR conditions with termId/sessionId INSIDE each branch
+        const orConditions = teacherAssignments
+            .filter(a => a.class_id && a.subject_id) // ✅ Filter out null references
+            .map(a => {
+                const condition = {
+                    classId: a.class_id,
+                    subjectId: a.subject_id
+                };
+                // ✅ CRITICAL: Include termId and sessionId in EACH OR branch
+                if (finalTermId) condition.termId = finalTermId;
+                if (finalSessionId) condition.sessionId = finalSessionId;
+                return condition;
+            });
+
+        if (orConditions.length === 0) {
+            return res.json({ success: true, data: [], message: 'No valid assignments found.' });
+        }
+
+        // ✅ Build query - termId/sessionId are now INSIDE $or, not at top level
+        const query = {
+            teacherId: req.user.id,
+            $or: orConditions
+        };
+
+        // Add optional filters (NOT term/session since they're already in $or)
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (status) query.status = status;
+
+        const skip = (page - 1) * limit;
+
+        const [assessments, total] = await Promise.all([
+            ContinuousAssessment.find(query)
+                .populate('studentId', 'firstName lastName admissionNumber')
+                .populate('classId', 'name level section')
+                .populate('subjectId', 'name code')
+                .populate('termId', 'name')
+                .populate('sessionId', 'name')
+                .populate('approvedBy', 'name')
+                .sort({ updatedAt: -1 })
+                .skip(skip)
+                .limit(parseInt(limit)),
+            ContinuousAssessment.countDocuments(query)
+        ]);
+
+        console.log(`[CA SUBMISSIONS] Found ${total} total, returning ${assessments.length}`);
+
+        // Group by class and subject for summary
+        const summary = {};
+        assessments.forEach(a => {
+            const key = `${a.classId?._id}-${a.subjectId?._id}`;
+            if (!summary[key]) {
+                summary[key] = {
+                    className: a.classId?.name || 'Unknown',
+                    classSection: a.classId?.section || '',
+                    subjectName: a.subjectId?.name || 'Unknown',
+                    total: 0,
+                    draft: 0,
+                    submitted: 0,
+                    approved: 0
+                };
+            }
+            summary[key].total++;
+            summary[key][a.status]++;
+        });
+
+        res.json({
+            success: true,
+            data: assessments,
+            summary: Object.values(summary),
+            pagination: {
+                page: parseInt(page),
+                limit: parseInt(limit),
+                total,
+                pages: Math.ceil(total / limit)
+            },
+            debug: {
+                resolvedTerm: resolved.termName,
+                resolvedSession: resolved.sessionName,
+                finalTermId: finalTermId?.toString(),
+                finalSessionId: finalSessionId?.toString(),
+                assignmentsCount: teacherAssignments.length,
+                orConditionsCount: orConditions.length
+            },
+            message: `Found ${total} assessment(s) for term: ${resolved.termName}, session: ${resolved.sessionName}`
+        });
+    } catch (error) {
+        console.error('[TEACHER CA SUBMISSIONS] Error:', error);
+        res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
 // POST /api/teacher-ca/push-test-results (no testId in URL - what frontend calls)
 app.post('/api/teacher-ca/push-test-results', authenticateToken, async (req, res) => {
     try {
@@ -10661,13 +10858,17 @@ app.put('/teacher/ca/submit/:classId/:subjectId', authenticateToken, async (req,
 });
 
 // GET - Teacher's own CA submissions and their status
+// GET - Teacher's own CA submissions and their status - FIXED
 app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'teacher') {
             return res.status(403).json({ success: false, message: 'Access denied. Teacher role required.' });
         }
 
-        const { classId, subjectId, termId, sessionId, status } = req.query;
+        const { classId, subjectId, termId, sessionId, status, page = 1, limit = 100 } = req.query;
+
+        // Use centralized term/session resolver
+        const resolved = await resolveTermAndSession(termId, sessionId);
 
         // Get teacher's assignments to filter valid combinations
         const teacherAssignments = await TeacherAssignment.find({
@@ -10695,20 +10896,39 @@ app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
             $or: orConditions
         };
 
+        // Use resolved term/session (or allow override with query params)
+        if (termId && mongoose.Types.ObjectId.isValid(termId)) {
+            query.termId = new mongoose.Types.ObjectId(termId);
+        } else if (resolved.termId) {
+            query.termId = resolved.termId;
+        }
+
+        if (sessionId && mongoose.Types.ObjectId.isValid(sessionId)) {
+            query.sessionId = new mongoose.Types.ObjectId(sessionId);
+        } else if (resolved.sessionId) {
+            query.sessionId = resolved.sessionId;
+        }
+
         if (classId) query.classId = classId;
         if (subjectId) query.subjectId = subjectId;
-        if (termId) query.termId = termId;
-        if (sessionId) query.sessionId = sessionId;
         if (status) query.status = status;
 
-        const assessments = await ContinuousAssessment.find(query)
-            .populate('studentId', 'firstName lastName admissionNumber')
-            .populate('classId', 'name level section')
-            .populate('subjectId', 'name code')
-            .populate('termId', 'name')
-            .populate('sessionId', 'name')
-            .populate('approvedBy', 'name')
-            .sort({ createdAt: -1 });
+        const skip = (page - 1) * limit;
+
+        const [assessments, total] = await Promise.all([
+            ContinuousAssessment.find(query)
+                .populate('studentId', 'firstName lastName admissionNumber')
+                .populate('classId', 'name level section')
+                .populate('subjectId', 'name code')
+                .populate('termId', 'name')
+                .populate('sessionId', 'name')
+                .populate('approvedBy', 'name')
+                // FIX: Sort by updatedAt to show recently approved items first
+                .sort({ updatedAt: -1 })
+                .skip(skip)
+                .limit(parseInt(limit)),
+            ContinuousAssessment.countDocuments(query)
+        ]);
 
         // Group by class and subject for summary
         const summary = {};
@@ -10733,7 +10953,19 @@ app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
             success: true,
             data: assessments,
             summary: Object.values(summary),
-            message: `Found ${assessments.length} assessment(s)`
+            pagination: {
+                page: parseInt(page),
+                limit: parseInt(limit),
+                total,
+                pages: Math.ceil(total / limit)
+            },
+            debug: {
+                resolvedTerm: resolved.termName,
+                resolvedSession: resolved.sessionName,
+                queryTermId: query.termId,
+                querySessionId: query.sessionId
+            },
+            message: `Found ${total} assessment(s) for term: ${resolved.termName}, session: ${resolved.sessionName}`
         });
     } catch (error) {
         console.error('[TEACHER CA SUBMISSIONS] Error:', error);
@@ -10753,6 +10985,8 @@ app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
 // GET TEACHER CA SUBJECTS COUNT
 // Endpoint: GET /teacher/ca/subjects-count
 // ============================================
+// GET /teacher/ca/subjects-count - FIXED
+// GET /teacher/ca/subjects-count - FIXED
 app.get('/teacher/ca/subjects-count', authenticateToken, async (req, res) => {
     try {
         if (req.user.role !== 'teacher') {
@@ -10763,6 +10997,7 @@ app.get('/teacher/ca/subjects-count', authenticateToken, async (req, res) => {
         }
 
         const teacherId = req.user.id;
+        const { termId, sessionId, countStatus } = req.query; // ✅ Added countStatus param
 
         // 1. Get total subjects assigned to this teacher
         const totalAssignments = await TeacherAssignment.countDocuments({
@@ -10770,25 +11005,28 @@ app.get('/teacher/ca/subjects-count', authenticateToken, async (req, res) => {
             isActive: true
         });
 
-        console.log(`[CA SUBJECTS COUNT] Teacher ${teacherId} has ${totalAssignments} total assignments`);
+        // 2. Use centralized term/session resolver
+        const resolved = await resolveTermAndSession(termId, sessionId);
 
-        // 2. Get active term for filtering CA entries
-        let termFilter = {};
-        let termInfo = null;
-        try {
-            const activeTerm = await Term.findOne({ status: 'active', isActive: true });
-            if (activeTerm) {
-                termFilter = { termId: activeTerm._id };
-                termInfo = activeTerm._id;
-                console.log(`[CA SUBJECTS COUNT] Filtering by active term: ${activeTerm._id}`);
-            } else {
-                console.log(`[CA SUBJECTS COUNT] No active term found, counting all CA entries`);
-            }
-        } catch (err) {
-            console.log(`[CA SUBJECTS COUNT] Error finding active term: ${err.message}`);
+        // 3. Build filter
+        const termFilter = {};
+        if (termId && mongoose.Types.ObjectId.isValid(termId)) {
+            termFilter.termId = new mongoose.Types.ObjectId(termId);
+        } else if (resolved.termId) {
+            termFilter.termId = new mongoose.Types.ObjectId(resolved.termId);
         }
 
-        // 3. Get count of unique class-subject combinations with CA entries
+        if (sessionId && mongoose.Types.ObjectId.isValid(sessionId)) {
+            termFilter.sessionId = new mongoose.Types.ObjectId(sessionId);
+        } else if (resolved.sessionId) {
+            termFilter.sessionId = resolved.sessionId;
+        }
+
+        // ✅ Determine which status to count (default: 'approved')
+        const statusToCount = countStatus || 'approved';
+        termFilter.status = statusToCount;
+
+        // 4. Get count of unique class-subject combinations
         const caResult = await ContinuousAssessment.aggregate([
             {
                 $match: {
@@ -10810,14 +11048,19 @@ app.get('/teacher/ca/subjects-count', authenticateToken, async (req, res) => {
         const completedSubjects = caResult.length > 0 ? caResult[0].total : 0;
         const pendingSubjects = Math.max(0, totalAssignments - completedSubjects);
 
-        console.log(`[CA SUBJECTS COUNT] Result - Total: ${totalAssignments}, Completed: ${completedSubjects}, Pending: ${pendingSubjects}`);
-
         res.status(200).json({
             success: true,
             data: {
                 totalSubjects: totalAssignments,
                 completedSubjects: completedSubjects,
-                pendingSubjects: pendingSubjects
+                pendingSubjects: pendingSubjects,
+                statusCounted: statusToCount // ✅ Show what status was counted
+            },
+            debug: {
+                termName: resolved.termName,
+                sessionName: resolved.sessionName,
+                termId: termFilter.termId,
+                sessionId: termFilter.sessionId
             }
         });
 
@@ -10841,6 +11084,109 @@ const validateObjectId = (req, res, next) => {
     }
     next();
 };
+
+// ===================================================================
+// *** FIX: RE-VERIFY OLD APPROVALS ***
+// ===================================================================
+app.post('/admin/ca/verify-approvals', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Access denied. Admin role required.' });
+        }
+
+        const { termId, sessionId, classId, subjectId, dryRun = true } = req.body;
+
+        // Resolve term/session
+        const resolved = await resolveTermAndSession(termId, sessionId);
+
+        // Build query for CA entries that might need fixing
+        const query = {
+            status: { $ne: 'approved' } // Get non-approved entries
+        };
+
+        if (resolved.termId) query.termId = resolved.termId;
+        if (resolved.sessionId) query.sessionId = resolved.sessionId;
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+
+        const nonApprovedEntries = await ContinuousAssessment.find(query)
+            .populate('studentId', 'firstName lastName admissionNumber')
+            .populate('classId', 'name')
+            .populate('subjectId', 'name')
+            .populate('teacherId', 'firstName lastName')
+            .sort({ updatedAt: -1 });
+
+        if (nonApprovedEntries.length === 0) {
+            return res.json({
+                success: true,
+                message: 'No non-approved CA entries found for the specified filters.',
+                data: {
+                    checked: 0,
+                    needsApproval: 0,
+                    fixed: 0,
+                    entries: []
+                }
+            });
+        }
+
+        // In dry run mode, just return what WOULD be fixed
+        if (dryRun) {
+            return res.json({
+                success: true,
+                message: `DRY RUN: Found ${nonApprovedEntries.length} non-approved entries.`,
+                data: {
+                    checked: nonApprovedEntries.length,
+                    needsApproval: nonApprovedEntries.length,
+                    fixed: 0,
+                    termName: resolved.termName,
+                    sessionName: resolved.sessionName,
+                    entries: nonApprovedEntries.map(e => ({
+                        id: e._id,
+                        student: `${e.studentId?.firstName} ${e.studentId?.lastName}`,
+                        admissionNumber: e.studentId?.admissionNumber,
+                        class: e.classId?.name,
+                        subject: e.subjectId?.name,
+                        teacher: `${e.teacherId?.firstName} ${e.teacherId?.lastName}`,
+                        currentStatus: e.status,
+                        totalScore: e.totalScore,
+                        grade: e.grade,
+                        updatedAt: e.updatedAt
+                    }))
+                }
+            });
+        }
+
+        // Actually fix the entries
+        const result = await ContinuousAssessment.updateMany(
+            { _id: { $in: nonApprovedEntries.map(e => e._id) } },
+            {
+                $set: {
+                    status: 'approved',
+                    approvedBy: req.user.id,
+                    approvedAt: new Date()
+                }
+            }
+        );
+
+        console.log(`[VERIFY APPROVALS] Fixed ${result.modifiedCount} entries for term: ${resolved.termName}`);
+
+        res.json({
+            success: true,
+            message: `Successfully approved ${result.modifiedCount} entries.`,
+            data: {
+                checked: nonApprovedEntries.length,
+                needsApproval: nonApprovedEntries.length,
+                fixed: result.modifiedCount,
+                termName: resolved.termName,
+                sessionName: resolved.sessionName
+            }
+        });
+
+    } catch (error) {
+        console.error('[VERIFY APPROVALS] Error:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+});
 
 // ===================================================================
 // *** ADMIN CA TEACHER PROGRESS ROUTE ***
@@ -14257,6 +14603,385 @@ app.get('/public/result-access-status', async (req, res) => {
     }
 });
 
+// ===================================================================
+// *** TEACHER BROADSHEET ROUTE ***
+// ===================================================================
+
+// GET - Get broadsheet for a class (teacher's assigned class)
+// Endpoint: GET /teacher/broadsheet/:classId
+// Query params: termId, sessionId, subjectFilter (all/assigned)
+// ===================================================================
+app.get('/teacher/broadsheet/:classId', authenticateToken, async (req, res) => {
+    try {
+        // ========== 1. AUTHORIZATION CHECK ==========
+        if (req.user.role !== 'teacher') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Teacher role required.' 
+            });
+        }
+
+        const { classId } = req.params;
+        const { termId, sessionId, subjectFilter } = req.query;
+
+        // Validate classId
+        if (!mongoose.Types.ObjectId.isValid(classId)) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'Invalid class ID format.' 
+            });
+        }
+
+        // ========== 2. VERIFY TEACHER ACCESS ==========
+        const classData = await Class.findById(classId)
+            .populate('teacherId', 'firstName lastName')
+            .populate('subjects', 'name code');
+
+        if (!classData) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'Class not found.' 
+            });
+        }
+
+        // Check if teacher is the class teacher OR has subject assignments
+        const isClassTeacher = classData.teacherId && 
+            classData.teacherId._id.toString() === req.user.id;
+
+        const teacherAssignments = await TeacherAssignment.find({
+            teacher_id: req.user.id,
+            class_id: classId,
+            isActive: true
+        }).populate('subject_id', 'name code');
+
+        if (!isClassTeacher && teacherAssignments.length === 0) {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. You are not the class teacher or assigned to any subject in this class.' 
+            });
+        }
+
+        // ========== 3. GET TERM AND SESSION ==========
+        let term, session;
+
+        if (termId) {
+            term = await Term.findById(termId);
+        }
+        if (!term) {
+            term = await Term.findOne({ status: 'active', isActive: true });
+        }
+        if (!term) {
+            term = await Term.findOne({ isActive: true }).sort({ startDate: -1 });
+        }
+
+        if (sessionId) {
+            session = await Session.findById(sessionId);
+        }
+        if (!session && term) {
+            session = term.session ? await Session.findById(term.session) : null;
+        }
+        if (!session) {
+            session = await Session.findOne({ isActive: true }).sort({ name: -1 });
+        }
+
+        if (!term || !session) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'No valid term or session found.' 
+            });
+        }
+
+        // ========== 4. DETERMINE SUBJECTS TO SHOW ==========
+        let subjectsToShow = [];
+
+        if (subjectFilter === 'assigned') {
+            // Show only subjects assigned to this teacher
+            subjectsToShow = teacherAssignments
+                .filter(a => a.subject_id)
+                .map(a => ({
+                    subjectId: a.subject_id._id,
+                    subjectName: a.subject_id.name,
+                    subjectCode: a.subject_id.code
+                }));
+        } else {
+            // Show all subjects in the class (default)
+            subjectsToShow = (classData.subjects || [])
+                .filter(s => s != null)
+                .map(s => ({
+                    subjectId: s._id,
+                    subjectName: s.name,
+                    subjectCode: s.code
+                }));
+        }
+
+        if (subjectsToShow.length === 0) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'No subjects found for this class.' 
+            });
+        }
+
+        // Sort subjects alphabetically
+        subjectsToShow.sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+
+        const subjectIds = subjectsToShow.map(s => s.subjectId);
+
+        // ========== 5. GET STUDENTS IN CLASS ==========
+        const students = await Student.find({ 
+            classId: classId, 
+            isDeleted: { $ne: true } 
+        })
+            .select('firstName lastName admissionNumber gender')
+            .sort({ lastName: 1, firstName: 1 });
+
+        if (students.length === 0) {
+            return res.json({
+                success: true,
+                data: {
+                    classInfo: {
+                        classId: classData._id,
+                        className: classData.name,
+                        classLevel: classData.level,
+                        classSection: classData.section,
+                        classTeacher: classData.teacherId 
+                            ? `${classData.teacherId.firstName} ${classData.teacherId.lastName}` 
+                            : 'Not Assigned'
+                    },
+                    termInfo: {
+                        id: term._id,
+                        name: term.name
+                    },
+                    sessionInfo: {
+                        id: session._id,
+                        name: session.name
+                    },
+                    subjects: subjectsToShow,
+                    students: [],
+                    statistics: {
+                        totalStudents: 0,
+                        highestTotal: 0,
+                        lowestTotal: 0,
+                        classAverage: 0,
+                        subjectsPassed: 0
+                    }
+                },
+                message: 'No students found in this class.'
+            });
+        }
+
+        const studentIds = students.map(s => s._id);
+
+        // ========== 6. GET ALL APPROVED ASSESSMENTS ==========
+        const assessments = await ContinuousAssessment.find({
+            studentId: { $in: studentIds },
+            classId: classId,
+            subjectId: { $in: subjectIds },
+            termId: term._id,
+            sessionId: session._id,
+            status: 'approved',
+            isActive: true
+        });
+
+        // Build assessment map: "studentId::subjectId" -> assessment
+        const assessmentMap = {};
+        assessments.forEach(a => {
+            const key = `${a.studentId}::${a.subjectId}`;
+            assessmentMap[key] = a;
+        });
+
+        // ========== 7. BUILD BROADSHEET DATA ==========
+        const broadsheetStudents = [];
+        let allTotals = [];
+
+        students.forEach(student => {
+            const scores = {};
+            let studentTotal = 0;
+            let subjectsWithScores = 0;
+
+            subjectsToShow.forEach(subject => {
+                const key = `${student._id}::${subject.subjectId}`;
+                const assessment = assessmentMap[key];
+
+                if (assessment) {
+                    scores[subject.subjectId.toString()] = {
+                        testScore: assessment.testScore || 0,
+                        noteTakingScore: assessment.noteTakingScore || 0,
+                        assignmentScore: assessment.assignmentScore || 0,
+                        totalCA: assessment.totalCA || 0,
+                        examScore: assessment.examScore || 0,
+                        totalScore: assessment.totalScore || 0,
+                        grade: assessment.grade || '',
+                        remark: assessment.remark || ''
+                    };
+                    studentTotal += assessment.totalScore || 0;
+                    subjectsWithScores++;
+                } else {
+                    scores[subject.subjectId.toString()] = null;
+                }
+            });
+
+            const averageScore = subjectsWithScores > 0 
+                ? Math.round((studentTotal / subjectsWithScores) * 100) / 100 
+                : 0;
+
+            broadsheetStudents.push({
+                studentId: student._id,
+                studentName: `${student.lastName} ${student.firstName}`,
+                firstName: student.firstName,
+                lastName: student.lastName,
+                admissionNumber: student.admissionNumber,
+                gender: student.gender,
+                scores: scores,
+                totalScore: studentTotal,
+                averageScore: averageScore,
+                subjectsWithScores: subjectsWithScores,
+                totalSubjects: subjectsToShow.length
+            });
+
+            if (subjectsWithScores > 0) {
+                allTotals.push(studentTotal);
+            }
+        });
+
+        // ========== 8. CALCULATE POSITIONS ==========
+        // Sort by total score descending for position calculation
+        const sortedByTotal = [...broadsheetStudents]
+            .sort((a, b) => b.totalScore - a.totalScore);
+
+        sortedByTotal.forEach((student, index) => {
+            // Handle ties - students with same score get same position
+            if (index > 0 && student.totalScore === sortedByTotal[index - 1].totalScore) {
+                student.position = sortedByTotal[index - 1].position;
+            } else {
+                student.position = index + 1;
+            }
+        });
+
+        // Map positions back to original order
+        const positionMap = {};
+        sortedByTotal.forEach(student => {
+            positionMap[student.studentId.toString()] = student.position;
+        });
+
+        broadsheetStudents.forEach(student => {
+            student.position = positionMap[student.studentId.toString()] || 0;
+        });
+
+        // ========== 9. CALCULATE STATISTICS ==========
+        const studentsWithScores = broadsheetStudents.filter(s => s.subjectsWithScores > 0);
+        const highestTotal = allTotals.length > 0 ? Math.max(...allTotals) : 0;
+        const lowestTotal = allTotals.length > 0 ? Math.min(...allTotals) : 0;
+        const classAverage = allTotals.length > 0 
+            ? Math.round((allTotals.reduce((a, b) => a + b, 0) / allTotals.length) * 100) / 100 
+            : 0;
+
+        // Count subjects where at least one student has a score
+        const subjectsPassed = subjectsToShow.filter(subject => {
+            return assessments.some(a => a.subjectId.toString() === subject.subjectId.toString());
+        }).length;
+
+        // ========== 10. CALCULATE SUBJECT STATISTICS ==========
+        const subjectStats = subjectsToShow.map(subject => {
+            const subjectAssessments = assessments.filter(
+                a => a.subjectId.toString() === subject.subjectId.toString()
+            );
+
+            if (subjectAssessments.length === 0) {
+                return {
+                    ...subject,
+                    totalStudents: 0,
+                    assessedStudents: 0,
+                    averageScore: 0,
+                    highestScore: 0,
+                    lowestScore: 0,
+                    passCount: 0,
+                    failCount: 0,
+                    gradeDistribution: { A: 0, B: 0, C: 0, D: 0, E: 0, F: 0 }
+                };
+            }
+
+            const scores = subjectAssessments.map(a => a.totalScore);
+            const passCount = subjectAssessments.filter(a => a.totalScore >= 50).length;
+            const failCount = subjectAssessments.length - passCount;
+
+            // Grade distribution
+            const gradeDistribution = { A: 0, B: 0, C: 0, D: 0, E: 0, F: 0 };
+            subjectAssessments.forEach(a => {
+                const grade = a.grade?.toUpperCase();
+                if (grade && gradeDistribution.hasOwnProperty(grade)) {
+                    gradeDistribution[grade]++;
+                }
+            });
+
+            return {
+                ...subject,
+                totalStudents: students.length,
+                assessedStudents: subjectAssessments.length,
+                averageScore: Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 100) / 100,
+                highestScore: Math.max(...scores),
+                lowestScore: Math.min(...scores),
+                passCount,
+                failCount,
+                passRate: Math.round((passCount / subjectAssessments.length) * 100),
+                gradeDistribution
+            };
+        });
+
+        // ========== 11. BUILD RESPONSE ==========
+        console.log(`[BROADSHEET] Teacher ${req.user.id} viewed broadsheet for class ${classData.name}. Students: ${students.length}, Subjects: ${subjectsToShow.length}`);
+
+        res.json({
+            success: true,
+            data: {
+                classInfo: {
+                    classId: classData._id,
+                    className: classData.name,
+                    classLevel: classData.level,
+                    classSection: classData.section,
+                    classTeacher: classData.teacherId 
+                        ? `${classData.teacherId.firstName} ${classData.teacherId.lastName}` 
+                        : 'Not Assigned',
+                    isClassTeacher: isClassTeacher,
+                    assignedSubjects: teacherAssignments.length
+                },
+                termInfo: {
+                    id: term._id,
+                    name: term.name,
+                    status: term.status
+                },
+                sessionInfo: {
+                    id: session._id,
+                    name: session.name
+                },
+                subjects: subjectsToShow,
+                subjectStats: subjectStats,
+                students: broadsheetStudents,
+                statistics: {
+                    totalStudents: students.length,
+                    assessedStudents: studentsWithScores.length,
+                    notAssessedStudents: students.length - studentsWithScores.length,
+                    highestTotal,
+                    lowestTotal,
+                    classAverage,
+                    subjectsTotal: subjectsToShow.length,
+                    subjectsWithScores: subjectsPassed
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error('[TEACHER BROADSHEET] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
+// ===================================================================
+// *** END OF TEACHER BROADSHEET ROUTE ***
+// ===================================================================
 
 // ... all your routes ...
 
