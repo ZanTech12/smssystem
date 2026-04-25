@@ -10429,6 +10429,113 @@ app.get('/teacher/ca/submissions', authenticateToken, async (req, res) => {
     }
 });
 
+// ===================================================================
+// *** GET ALL APPROVED CAs FOR UNAPPROVE VIEW ***
+// ===================================================================
+app.get('/admin/ca/all-approved', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const { termId, sessionId, classId, subjectId, teacherId, search } = req.query;
+
+        // Build query - start with just isActive and status
+        const query = { 
+            status: 'approved',
+            isActive: true 
+        };
+
+        // ONLY filter by term/session if EXPLICITLY provided
+        // This allows seeing ALL approved CAs when no filter is selected
+        if (termId && termId !== 'all' && mongoose.Types.ObjectId.isValid(termId)) {
+            query.termId = new mongoose.Types.ObjectId(termId);
+        }
+        if (sessionId && sessionId !== 'all' && mongoose.Types.ObjectId.isValid(sessionId)) {
+            query.sessionId = new mongoose.Types.ObjectId(sessionId);
+        }
+        
+        // Optional filters
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (teacherId) query.teacherId = teacherId;
+
+        // Handle search
+        if (search) {
+            const students = await Student.find({
+                $or: [
+                    { firstName: { $regex: search, $options: 'i' } },
+                    { lastName: { $regex: search, $options: 'i' } },
+                    { admissionNumber: { $regex: search, $options: 'i' } }
+                ],
+                isDeleted: { $ne: true }
+            }).select('_id');
+            
+            if (students.length > 0) {
+                query.studentId = { $in: students.map(s => s._id) };
+            } else {
+                return res.json({ 
+                    success: true, 
+                    data: [],
+                    summary: { total: 0, byTerm: {} },
+                    message: 'No students match your search.' 
+                });
+            }
+        }
+
+        console.log('[ALL APPROVED CA] Query:', JSON.stringify(query, null, 2));
+
+        // Fetch ALL records without pagination limit
+        const assessments = await ContinuousAssessment.find(query)
+            .populate('studentId', 'firstName lastName admissionNumber')
+            .populate('classId', 'name level section')
+            .populate('subjectId', 'name code')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name')
+            .populate('teacherId', 'firstName lastName')
+            .populate('approvedBy', 'name')
+            .sort({ updatedAt: -1 }); // Most recently approved first
+
+        // Group by term/session for summary
+        const byTermSession = {};
+        assessments.forEach(a => {
+            const key = `${a.termId?._id || 'unknown'}::${a.sessionId?._id || 'unknown'}`;
+            if (!byTermSession[key]) {
+                byTermSession[key] = {
+                    termId: a.termId?._id,
+                    termName: a.termId?.name || 'Unknown',
+                    sessionId: a.sessionId?._id,
+                    sessionName: a.sessionId?.name || 'Unknown',
+                    count: 0
+                };
+            }
+            byTermSession[key].count++;
+        });
+
+        console.log(`[ALL APPROVED CA] Found ${assessments.length} approved records`);
+
+        res.json({
+            success: true,
+            data: assessments,
+            summary: { 
+                total: assessments.length,
+                byTerm: Object.values(byTermSession).sort((a, b) => b.termName?.localeCompare(a.termName))
+            }
+        });
+
+    } catch (error) {
+        console.error('[ALL APPROVED CA] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
+    }
+});
+
 // ============================================
 // GET TEACHER CA SUBJECTS COUNT
 // Endpoint: GET /teacher/ca/subjects-count
@@ -11054,6 +11161,99 @@ app.put('/continuous-assessments/:id/unapprove', authenticateToken, validateObje
         }
         
         res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+});
+
+app.post('/continuous-assessments/bulk/unapprove', authenticateToken, async (req, res) => {
+    try {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ 
+                success: false, 
+                message: 'Access denied. Admin role required.' 
+            });
+        }
+
+        const { ids, classId, subjectId, termId, sessionId } = req.body;
+
+        // Build query - can use IDs array OR filters
+        const query = { 
+            status: 'approved',
+            isActive: true 
+        };
+
+        if (ids && Array.isArray(ids) && ids.length > 0) {
+            // Validate all IDs
+            const validIds = ids.filter(id => mongoose.Types.ObjectId.isValid(id));
+            if (validIds.length === 0) {
+                return res.status(400).json({ 
+                    success: false, 
+                    message: 'No valid IDs provided.' 
+                });
+            }
+            query._id = { $in: validIds };
+        } else {
+            // Use filters instead of IDs
+            if (classId) query.classId = classId;
+            if (subjectId) query.subjectId = subjectId;
+            if (termId) query.termId = termId;
+            if (sessionId) query.sessionId = sessionId;
+        }
+
+        console.log(`[BULK UNAPPROVE] Query:`, JSON.stringify(query, null, 2));
+
+        // Count how many will be affected
+        const countBefore = await ContinuousAssessment.countDocuments(query);
+
+        if (countBefore === 0) {
+            return res.status(404).json({ 
+                success: false, 
+                message: 'No approved assessments found matching your criteria.' 
+            });
+        }
+
+        // Perform the bulk update
+        const updateResult = await ContinuousAssessment.updateMany(
+            query,
+            { 
+                $set: { status: 'submitted' },
+                $unset: { approvedBy: 1, approvedAt: 1 }
+            }
+        );
+
+        // Verify the update
+        const countAfter = await ContinuousAssessment.countDocuments({
+            _id: query._id ? { $in: query._id.$in } : undefined,
+            classId: query.classId,
+            subjectId: query.subjectId,
+            termId: query.termId,
+            sessionId: query.sessionId,
+            status: 'submitted'
+        });
+
+        console.log(`[BULK UNAPPROVE] Results:`, {
+            found: countBefore,
+            modified: updateResult.modifiedCount,
+            nowSubmitted: countAfter
+        });
+
+        res.json({ 
+            success: true, 
+            message: `Successfully unapproved ${updateResult.modifiedCount} assessment(s). They are now in "submitted" status.`,
+            data: {
+                requested: ids ? ids.length : 'filtered',
+                found: countBefore,
+                modified: updateResult.modifiedCount,
+                nowInSubmittedStatus: countAfter
+            }
+        });
+
+    } catch (error) {
+        console.error('[BULK UNAPPROVE] Error:', error);
+        res.status(500).json({ 
+            success: false, 
+            message: 'Internal server error', 
+            error: error.message 
+        });
     }
 });
 
