@@ -16378,6 +16378,1412 @@ app.get('/admin/students/:studentId/all-subject-scores', authenticateToken, requ
 // ==========================================
 // 🛑 ADD THESE HANDLERS AT THE VERY BOTTOM
 // ==========================================
+// ===================================================================
+// *** STUDENT CLASSES AND SCORES MANAGEMENT ***
+// Fetch, Edit, Delete, and Update student scores
+// ===================================================================
+
+// ─────────────────────────────────────────────────────────────
+// GET - Get all students with their classes and scores
+// Endpoint: GET /api/students-classes-scores
+// Query: termId, sessionId, classId, subjectId, status, page, limit, search
+// ─────────────────────────────────────────────────────────────
+app.get('/api/students-classes-scores', authenticateToken, async (req, res) => {
+    try {
+        const { 
+            termId, sessionId, classId, subjectId, status, 
+            page = 1, limit = 50, search 
+        } = req.query;
+
+        // Role-based access
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Admin or Teacher role required.'
+            });
+        }
+
+        // Resolve term and session
+        const resolved = await resolveTermAndSession(termId, sessionId);
+
+        // Build base query
+        const query = { isActive: true };
+
+        if (resolved.termId) query.termId = resolved.termId;
+        if (resolved.sessionId) query.sessionId = resolved.sessionId;
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (status) query.status = status;
+
+        // Teachers can only see their own assigned classes/subjects
+        if (req.user.role === 'teacher') {
+            const teacherAssignments = await TeacherAssignment.find({
+                teacher_id: req.user.id,
+                isActive: true
+            });
+
+            if (teacherAssignments.length === 0) {
+                return res.json({
+                    success: true,
+                    data: [],
+                    pagination: { page: 1, limit: parseInt(limit), total: 0, pages: 0 },
+                    message: 'No assignments found for this teacher.'
+                });
+            }
+
+            const classSubjectCombinations = teacherAssignments.map(a => ({
+                classId: a.class_id,
+                subjectId: a.subject_id
+            }));
+
+            const orConditions = classSubjectCombinations
+                .filter(c => c.classId && c.subjectId)
+                .map(c => ({
+                    classId: c.classId,
+                    subjectId: c.subjectId
+                }));
+
+            if (orConditions.length > 0) {
+                query.$or = orConditions;
+            }
+        }
+
+        // Handle search
+        if (search) {
+            const students = await Student.find({
+                $or: [
+                    { firstName: { $regex: search, $options: 'i' } },
+                    { lastName: { $regex: search, $options: 'i' } },
+                    { admissionNumber: { $regex: search, $options: 'i' } }
+                ],
+                isDeleted: { $ne: true }
+            }).select('_id');
+
+            if (students.length > 0) {
+                query.studentId = { $in: students.map(s => s._id) };
+            } else {
+                return res.json({
+                    success: true,
+                    data: [],
+                    pagination: { page: 1, limit: parseInt(limit), total: 0, pages: 0 },
+                    message: 'No students match your search.'
+                });
+            }
+        }
+
+        const skip = (page - 1) * limit;
+
+        const [assessments, total] = await Promise.all([
+            ContinuousAssessment.find(query)
+                .populate('studentId', 'firstName lastName admissionNumber gender classId')
+                .populate('classId', 'name level section session')
+                .populate('subjectId', 'name code')
+                .populate('termId', 'name')
+                .populate('sessionId', 'name')
+                .populate('teacherId', 'firstName lastName')
+                .populate('approvedBy', 'name')
+                .sort({ 'studentId.lastName': 1, 'studentId.firstName': 1, 'subjectId.name': 1 })
+                .skip(skip)
+                .limit(parseInt(limit)),
+            ContinuousAssessment.countDocuments(query)
+        ]);
+
+        // Format the response
+        const formattedData = assessments.map(a => ({
+            id: a._id,
+            student: {
+                id: a.studentId?._id,
+                firstName: a.studentId?.firstName,
+                lastName: a.studentId?.lastName,
+                fullName: a.studentId ? `${a.studentId.lastName} ${a.studentId.firstName}` : 'Unknown',
+                admissionNumber: a.studentId?.admissionNumber,
+                gender: a.studentId?.gender
+            },
+            class: {
+                id: a.classId?._id,
+                name: a.classId?.name,
+                level: a.classId?.level,
+                section: a.classId?.section,
+                session: a.classId?.session,
+                fullName: a.classId ? `${a.classId.name} ${a.classId.section || ''}`.trim() : 'N/A'
+            },
+            subject: {
+                id: a.subjectId?._id,
+                name: a.subjectId?.name,
+                code: a.subjectId?.code
+            },
+            teacher: {
+                id: a.teacherId?._id,
+                name: a.teacherId ? `${a.teacherId.firstName} ${a.teacherId.lastName}` : 'N/A'
+            },
+            term: {
+                id: a.termId?._id,
+                name: a.termId?.name
+            },
+            session: {
+                id: a.sessionId?._id,
+                name: a.sessionId?.name
+            },
+            scores: {
+                testScore: a.testScore || 0,
+                noteTakingScore: a.noteTakingScore || 0,
+                assignmentScore: a.assignmentScore || 0,
+                totalCA: a.totalCA || 0,
+                examScore: a.examScore || 0,
+                totalScore: a.totalScore || 0
+            },
+            grade: a.grade || '',
+            remark: a.remark || '',
+            status: a.status || 'draft',
+            approvedBy: a.approvedBy?.name || null,
+            approvedAt: a.approvedAt,
+            updatedAt: a.updatedAt,
+            createdAt: a.createdAt
+        }));
+
+        // Calculate summary statistics
+        const scoredRecords = assessments.filter(a => a.totalScore > 0);
+        const summary = {
+            totalRecords: total,
+            scoredRecords: scoredRecords.length,
+            averageScore: scoredRecords.length > 0
+                ? Math.round((scoredRecords.reduce((sum, a) => sum + a.totalScore, 0) / scoredRecords.length) * 100) / 100
+                : 0,
+            highestScore: scoredRecords.length > 0 ? Math.max(...scoredRecords.map(a => a.totalScore)) : 0,
+            lowestScore: scoredRecords.length > 0 ? Math.min(...scoredRecords.map(a => a.totalScore)) : 0,
+            statusBreakdown: {
+                draft: assessments.filter(a => a.status === 'draft').length,
+                submitted: assessments.filter(a => a.status === 'submitted').length,
+                approved: assessments.filter(a => a.status === 'approved').length
+            }
+        };
+
+        res.json({
+            success: true,
+            data: formattedData,
+            summary,
+            pagination: {
+                page: parseInt(page),
+                limit: parseInt(limit),
+                total,
+                pages: Math.ceil(total / limit)
+            },
+            meta: {
+                termName: resolved.termName,
+                sessionName: resolved.sessionName,
+                termId: resolved.termId,
+                sessionId: resolved.sessionId
+            }
+        });
+
+    } catch (error) {
+        console.error('[STUDENTS CLASSES SCORES] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// GET - Get a single student's complete classes and scores
+// Endpoint: GET /api/students-classes-scores/:studentId
+// Query: termId, sessionId, classId, subjectId, status
+// ─────────────────────────────────────────────────────────────
+app.get('/api/students-classes-scores/:studentId', authenticateToken, async (req, res) => {
+    try {
+        const { studentId } = req.params;
+        const { termId, sessionId, classId, subjectId, status } = req.query;
+
+        // Validate studentId
+        if (!mongoose.Types.ObjectId.isValid(studentId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid student ID format.'
+            });
+        }
+
+        // Students can only view their own data
+        if (req.user.role === 'student' && req.user.id !== studentId) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. You can only view your own scores.'
+            });
+        }
+
+        // Verify student exists
+        const student = await Student.findOne({
+            _id: studentId,
+            isDeleted: { $ne: true }
+        }).populate('classId', 'name level section session subjects teacherId');
+
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found.'
+            });
+        }
+
+        // Resolve term and session
+        const resolved = await resolveTermAndSession(termId, sessionId);
+
+        if (!resolved.termId || !resolved.sessionId) {
+            return res.status(400).json({
+                success: false,
+                message: 'No valid term or session found.'
+            });
+        }
+
+        // Build query
+        const query = {
+            studentId: new mongoose.Types.ObjectId(studentId),
+            termId: resolved.termId,
+            sessionId: resolved.sessionId,
+            isActive: true
+        };
+
+        if (classId) query.classId = classId;
+        if (subjectId) query.subjectId = subjectId;
+        if (status && req.user.role !== 'student') query.status = status;
+
+        // Students only see approved scores
+        if (req.user.role === 'student') {
+            query.status = 'approved';
+        }
+
+        // Get all assessments for this student
+        const assessments = await ContinuousAssessment.find(query)
+            .populate('classId', 'name level section session')
+            .populate('subjectId', 'name code')
+            .populate('termId', 'name')
+            .populate('sessionId', 'name')
+            .populate('teacherId', 'firstName lastName')
+            .populate('approvedBy', 'name')
+            .sort({ 'subjectId.name': 1 });
+
+        // Get subjects from the student's class
+        const classSubjects = student.classId?.subjects || [];
+        const populatedSubjects = await Subject.find({
+            _id: { $in: classSubjects }
+        }).select('name code').sort({ name: 1 });
+
+        // Build subjects with scores
+        const subjectsWithScores = populatedSubjects.map(subject => {
+            const assessment = assessments.find(
+                a => a.subjectId && a.subjectId._id.toString() === subject._id.toString()
+            );
+
+            return {
+                subjectId: subject._id,
+                subjectName: subject.name,
+                subjectCode: subject.code,
+                hasScore: !!assessment,
+                assessment: assessment ? {
+                    id: assessment._id,
+                    testScore: assessment.testScore || 0,
+                    noteTakingScore: assessment.noteTakingScore || 0,
+                    assignmentScore: assessment.assignmentScore || 0,
+                    totalCA: assessment.totalCA || 0,
+                    examScore: assessment.examScore || 0,
+                    totalScore: assessment.totalScore || 0,
+                    grade: assessment.grade || '',
+                    remark: assessment.remark || '',
+                    status: assessment.status,
+                    teacherName: assessment.teacherId ? `${assessment.teacherId.firstName} ${assessment.teacherId.lastName}` : 'N/A',
+                    approvedBy: assessment.approvedBy?.name || null,
+                    updatedAt: assessment.updatedAt
+                } : null
+            };
+        });
+
+        // Also get scores from other classes (if student was transferred)
+        const otherClassScores = assessments.filter(
+            a => !student.classId || !a.classId || a.classId._id.toString() !== student.classId._id.toString()
+        ).map(a => ({
+            id: a._id,
+            classId: a.classId?._id,
+            className: a.classId ? `${a.classId.name} ${a.classId.section || ''}`.trim() : 'N/A',
+            subjectId: a.subjectId?._id,
+            subjectName: a.subjectId?.name || 'Unknown',
+            subjectCode: a.subjectId?.code || '',
+            testScore: a.testScore || 0,
+            noteTakingScore: a.noteTakingScore || 0,
+            assignmentScore: a.assignmentScore || 0,
+            totalCA: a.totalCA || 0,
+            examScore: a.examScore || 0,
+            totalScore: a.totalScore || 0,
+            grade: a.grade || '',
+            status: a.status
+        }));
+
+        // Calculate summary
+        const scoredAssessments = assessments.filter(a => a.totalScore > 0);
+        const totalScore = scoredAssessments.reduce((sum, a) => sum + a.totalScore, 0);
+        const averageScore = scoredAssessments.length > 0
+            ? Math.round((totalScore / scoredAssessments.length) * 100) / 100
+            : 0;
+
+        // Grade distribution
+        const gradeDistribution = {};
+        scoredAssessments.forEach(a => {
+            const g = a.grade || 'N/A';
+            gradeDistribution[g] = (gradeDistribution[g] || 0) + 1;
+        });
+
+        res.json({
+            success: true,
+            data: {
+                student: {
+                    _id: student._id,
+                    firstName: student.firstName,
+                    lastName: student.lastName,
+                    admissionNumber: student.admissionNumber,
+                    gender: student.gender,
+                    class: student.classId ? {
+                        id: student.classId._id,
+                        name: student.classId.name,
+                        level: student.classId.level,
+                        section: student.classId.section,
+                        session: student.classId.session,
+                        fullName: `${student.classId.name} ${student.classId.section || ''}`.trim(),
+                        teacher: student.classId.teacherId
+                            ? `${student.classId.teacherId.firstName || ''} ${student.classId.teacherId.lastName || ''}`.trim()
+                            : 'Not Assigned'
+                    } : null
+                },
+                term: {
+                    id: resolved.termId,
+                    name: resolved.termName
+                },
+                session: {
+                    id: resolved.sessionId,
+                    name: resolved.sessionName
+                },
+                subjects: subjectsWithScores,
+                otherClassScores,
+                summary: {
+                    totalSubjects: populatedSubjects.length,
+                    subjectsWithScores: scoredAssessments.length,
+                    subjectsWithoutScores: populatedSubjects.length - scoredAssessments.length,
+                    totalScore,
+                    averageScore,
+                    highestScore: scoredAssessments.length > 0 ? Math.max(...scoredAssessments.map(a => a.totalScore)) : 0,
+                    lowestScore: scoredAssessments.length > 0 ? Math.min(...scoredAssessments.map(a => a.totalScore)) : 0,
+                    gradeDistribution,
+                    statusBreakdown: {
+                        draft: assessments.filter(a => a.status === 'draft').length,
+                        submitted: assessments.filter(a => a.status === 'submitted').length,
+                        approved: assessments.filter(a => a.status === 'approved').length
+                    }
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error('[STUDENT CLASSES SCORES] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// POST - Create a new score record for a student
+// Endpoint: POST /api/students-classes-scores
+// Body: { 
+//   studentId, classId, subjectId, termId, sessionId, teacherId,
+//   testScore, noteTakingScore, assignmentScore, examScore, status
+// }
+// ─────────────────────────────────────────────────────────────
+app.post('/api/students-classes-scores', authenticateToken, async (req, res) => {
+    try {
+        const {
+            studentId, classId, subjectId, termId, sessionId, teacherId,
+            testScore, noteTakingScore, assignmentScore, examScore, status
+        } = req.body;
+
+        // Role check
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied.'
+            });
+        }
+
+        // Validate required fields
+        if (!studentId || !classId || !subjectId || !termId || !sessionId) {
+            return res.status(400).json({
+                success: false,
+                message: 'studentId, classId, subjectId, termId, and sessionId are required.'
+            });
+        }
+
+        // Validate ObjectIds
+        const ids = { studentId, classId, subjectId, termId, sessionId };
+        for (const [name, id] of Object.entries(ids)) {
+            if (!mongoose.Types.ObjectId.isValid(id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Invalid ${name} format.`
+                });
+            }
+        }
+
+        // Teacher assignment check
+        if (req.user.role === 'teacher') {
+            const assignment = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: classId,
+                subject_id: subjectId,
+                isActive: true
+            });
+
+            if (!assignment) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not assigned to this class and subject.'
+                });
+            }
+        }
+
+        // Verify student exists and is in the class
+        const student = await Student.findOne({
+            _id: studentId,
+            classId,
+            isDeleted: { $ne: true }
+        });
+
+        if (!student) {
+            return res.status(404).json({
+                success: false,
+                message: 'Student not found or not enrolled in this class.'
+            });
+        }
+
+        // Score validation helper
+        const validateScore = (score, max, fieldName) => {
+            if (score === undefined || score === null) return 0;
+            const num = Number(score);
+            if (isNaN(num)) throw new Error(`${fieldName} must be a number.`);
+            if (num < 0 || num > max) throw new Error(`${fieldName} must be between 0 and ${max}.`);
+            return Math.round(num * 100) / 100;
+        };
+
+        try {
+            const finalTestScore = validateScore(testScore, 20, 'Test Score');
+            const finalNoteScore = validateScore(noteTakingScore, 10, 'Note Taking Score');
+            const finalAssignScore = validateScore(assignmentScore, 10, 'Assignment Score');
+            const finalExamScore = validateScore(examScore, 60, 'Exam Score');
+        } catch (validationError) {
+            return res.status(400).json({
+                success: false,
+                message: validationError.message
+            });
+        }
+
+        const finalTestScore = validateScore(testScore, 20, 'Test Score');
+        const finalNoteScore = validateScore(noteTakingScore, 10, 'Note Taking Score');
+        const finalAssignScore = validateScore(assignmentScore, 10, 'Assignment Score');
+        const finalExamScore = validateScore(examScore, 60, 'Exam Score');
+
+        const totalCA = finalTestScore + finalNoteScore + finalAssignScore;
+        const totalScore = totalCA + finalExamScore;
+        const { grade, remark } = await calculateGrade(totalScore);
+
+        // Check for existing record
+        const existing = await ContinuousAssessment.findOne({
+            studentId,
+            classId,
+            subjectId,
+            termId,
+            sessionId
+        });
+
+        if (existing) {
+            return res.status(400).json({
+                success: false,
+                message: 'Score record already exists for this student/subject/term/session. Use PUT to update instead.',
+                existingId: existing._id
+            });
+        }
+
+        // Create new record
+        const finalTeacherId = teacherId || req.user.id;
+        const finalStatus = status || 'draft';
+
+        const newAssessment = new ContinuousAssessment({
+            studentId,
+            classId,
+            subjectId,
+            termId,
+            sessionId,
+            teacherId: finalTeacherId,
+            testScore: finalTestScore,
+            noteTakingScore: finalNoteScore,
+            assignmentScore: finalAssignScore,
+            totalCA,
+            examScore: finalExamScore,
+            totalScore,
+            grade,
+            remark,
+            status: finalStatus
+        });
+
+        if (finalStatus === 'approved' && req.user.role === 'admin') {
+            newAssessment.approvedBy = req.user.id;
+            newAssessment.approvedAt = new Date();
+        }
+
+        await newAssessment.save();
+
+        // Populate for response
+        await newAssessment.populate([
+            'studentId',
+            'classId',
+            'subjectId',
+            'termId',
+            'sessionId',
+            'teacherId',
+            'approvedBy'
+        ]);
+
+        console.log(`[CREATE SCORE] Created score for ${student.firstName} ${student.lastName}, subject: ${newAssessment.subjectId?.name}`);
+
+        res.status(201).json({
+            success: true,
+            message: 'Score record created successfully.',
+            data: {
+                id: newAssessment._id,
+                student: {
+                    id: newAssessment.studentId?._id,
+                    name: newAssessment.studentId ? `${newAssessment.studentId.firstName} ${newAssessment.studentId.lastName}` : 'Unknown',
+                    admissionNumber: newAssessment.studentId?.admissionNumber
+                },
+                class: {
+                    id: newAssessment.classId?._id,
+                    name: newAssessment.classId ? `${newAssessment.classId.name} ${newAssessment.classId.section || ''}`.trim() : 'N/A'
+                },
+                subject: {
+                    id: newAssessment.subjectId?._id,
+                    name: newAssessment.subjectId?.name || 'Unknown'
+                },
+                scores: {
+                    testScore: newAssessment.testScore,
+                    noteTakingScore: newAssessment.noteTakingScore,
+                    assignmentScore: newAssessment.assignmentScore,
+                    totalCA: newAssessment.totalCA,
+                    examScore: newAssessment.examScore,
+                    totalScore: newAssessment.totalScore
+                },
+                grade: newAssessment.grade,
+                remark: newAssessment.remark,
+                status: newAssessment.status,
+                updatedAt: newAssessment.updatedAt
+            }
+        });
+
+    } catch (error) {
+        console.error('[CREATE SCORE] Error:', error);
+        if (error.code === 11000) {
+            return res.status(400).json({
+                success: false,
+                message: 'Score record already exists for this combination.'
+            });
+        }
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// PUT - Update/Edit a student's score record
+// Endpoint: PUT /api/students-classes-scores/:assessmentId
+// Body: { testScore, noteTakingScore, assignmentScore, examScore, status }
+// ─────────────────────────────────────────────────────────────
+app.put('/api/students-classes-scores/:assessmentId', authenticateToken, async (req, res) => {
+    try {
+        const { assessmentId } = req.params;
+        const { testScore, noteTakingScore, assignmentScore, examScore, status } = req.body;
+
+        if (!mongoose.Types.ObjectId.isValid(assessmentId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid assessment ID format.'
+            });
+        }
+
+        // Find the assessment
+        const assessment = await ContinuousAssessment.findById(assessmentId);
+
+        if (!assessment) {
+            return res.status(404).json({
+                success: false,
+                message: 'Score record not found.'
+            });
+        }
+
+        if (!assessment.isActive) {
+            return res.status(400).json({
+                success: false,
+                message: 'This score record has been deactivated.'
+            });
+        }
+
+        // Teacher can only edit their own assessments (unless admin)
+        if (req.user.role === 'teacher') {
+            if (assessment.teacherId.toString() !== req.user.id) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You can only edit your own score records.'
+                });
+            }
+
+            // Teachers cannot edit approved records
+            if (assessment.status === 'approved') {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Cannot edit approved records. Contact admin for changes.'
+                });
+            }
+
+            // Verify teacher still has assignment
+            const assignment = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: assessment.classId,
+                subject_id: assessment.subjectId,
+                isActive: true
+            });
+
+            if (!assignment) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are no longer assigned to this class and subject.'
+                });
+            }
+        }
+
+        // Score validation helper
+        const validateScore = (score, max, fieldName) => {
+            if (score === undefined || score === null) return { valid: true, value: null };
+            const num = Number(score);
+            if (isNaN(num)) {
+                return { valid: false, error: `${fieldName} must be a number.` };
+            }
+            if (num < 0 || num > max) {
+                return { valid: false, error: `${fieldName} must be between 0 and ${max}.` };
+            }
+            return { valid: true, value: Math.round(num * 100) / 100 };
+        };
+
+        // Validate each score field
+        const testResult = validateScore(testScore, 20, 'Test Score');
+        if (!testResult.valid) return res.status(400).json({ success: false, message: testResult.error });
+
+        const noteResult = validateScore(noteTakingScore, 10, 'Note Taking Score');
+        if (!noteResult.valid) return res.status(400).json({ success: false, message: noteResult.error });
+
+        const assignResult = validateScore(assignmentScore, 10, 'Assignment Score');
+        if (!assignResult.valid) return res.status(400).json({ success: false, message: assignResult.error });
+
+        const examResult = validateScore(examScore, 60, 'Exam Score');
+        if (!examResult.valid) return res.status(400).json({ success: false, message: examResult.error });
+
+        // Validate status if provided
+        if (status !== undefined && !['draft', 'submitted', 'approved'].includes(status)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Status must be one of: draft, submitted, approved.'
+            });
+        }
+
+        // Store old values for logging
+        const oldValues = {
+            testScore: assessment.testScore,
+            noteTakingScore: assessment.noteTakingScore,
+            assignmentScore: assessment.assignmentScore,
+            examScore: assessment.examScore,
+            totalScore: assessment.totalScore,
+            grade: assessment.grade,
+            status: assessment.status
+        };
+
+        // Update scores
+        if (testResult.value !== null) assessment.testScore = testResult.value;
+        if (noteResult.value !== null) assessment.noteTakingScore = noteResult.value;
+        if (assignResult.value !== null) assessment.assignmentScore = assignResult.value;
+        if (examResult.value !== null) assessment.examScore = examResult.value;
+
+        // Recalculate totals
+        assessment.totalCA = (assessment.testScore || 0) + (assessment.noteTakingScore || 0) + (assessment.assignmentScore || 0);
+        assessment.totalScore = assessment.totalCA + (assessment.examScore || 0);
+
+        // Recalculate grade
+        const { grade, remark } = await calculateGrade(assessment.totalScore);
+        assessment.grade = grade;
+        assessment.remark = remark;
+
+        // Handle status changes
+        if (status === 'approved' && req.user.role === 'admin') {
+            assessment.status = 'approved';
+            assessment.approvedBy = req.user.id;
+            assessment.approvedAt = new Date();
+        } else if (status === 'submitted') {
+            assessment.status = 'submitted';
+            assessment.submittedAt = new Date();
+        } else if (status === 'draft') {
+            assessment.status = 'draft';
+            if (oldValues.status === 'approved') {
+                assessment.approvedBy = undefined;
+                assessment.approvedAt = undefined;
+            }
+        } else if (status && req.user.role === 'admin') {
+            assessment.status = status;
+        }
+
+        await assessment.save();
+
+        // Populate for response
+        await assessment.populate([
+            'studentId',
+            'classId',
+            'subjectId',
+            'termId',
+            'sessionId',
+            'teacherId',
+            'approvedBy'
+        ]);
+
+        console.log(`[UPDATE SCORE] Updated ${assessmentId}:`);
+        console.log(`  Student: ${assessment.studentId?.firstName} ${assessment.studentId?.lastName}`);
+        console.log(`  Subject: ${assessment.subjectId?.name}`);
+        console.log(`  OLD: Total=${oldValues.totalScore}, Grade=${oldValues.grade}`);
+        console.log(`  NEW: Total=${assessment.totalScore}, Grade=${assessment.grade}`);
+
+        res.json({
+            success: true,
+            message: 'Score record updated successfully.',
+            data: {
+                id: assessment._id,
+                student: {
+                    id: assessment.studentId?._id,
+                    name: assessment.studentId ? `${assessment.studentId.firstName} ${assessment.studentId.lastName}` : 'Unknown',
+                    admissionNumber: assessment.studentId?.admissionNumber
+                },
+                class: {
+                    id: assessment.classId?._id,
+                    name: assessment.classId ? `${assessment.classId.name} ${assessment.classId.section || ''}`.trim() : 'N/A'
+                },
+                subject: {
+                    id: assessment.subjectId?._id,
+                    name: assessment.subjectId?.name || 'Unknown'
+                },
+                scores: {
+                    testScore: assessment.testScore,
+                    noteTakingScore: assessment.noteTakingScore,
+                    assignmentScore: assessment.assignmentScore,
+                    totalCA: assessment.totalCA,
+                    examScore: assessment.examScore,
+                    totalScore: assessment.totalScore
+                },
+                grade: assessment.grade,
+                remark: assessment.remark,
+                status: assessment.status,
+                approvedBy: assessment.approvedBy?.name || null,
+                approvedAt: assessment.approvedAt,
+                updatedAt: assessment.updatedAt
+            },
+            changes: {
+                oldValues,
+                newValues: {
+                    totalScore: assessment.totalScore,
+                    grade: assessment.grade,
+                    status: assessment.status
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error('[UPDATE SCORE] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// DELETE - Delete a student's score record
+// Endpoint: DELETE /api/students-classes-scores/:assessmentId
+// ─────────────────────────────────────────────────────────────
+app.delete('/api/students-classes-scores/:assessmentId', authenticateToken, async (req, res) => {
+    try {
+        const { assessmentId } = req.params;
+
+        if (!mongoose.Types.ObjectId.isValid(assessmentId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid assessment ID format.'
+            });
+        }
+
+        // Find the assessment
+        const assessment = await ContinuousAssessment.findById(assessmentId)
+            .populate('studentId', 'firstName lastName admissionNumber')
+            .populate('subjectId', 'name');
+
+        if (!assessment) {
+            return res.status(404).json({
+                success: false,
+                message: 'Score record not found.'
+            });
+        }
+
+        const studentName = assessment.studentId
+            ? `${assessment.studentId.firstName} ${assessment.studentId.lastName}`
+            : 'Unknown';
+        const subjectName = assessment.subjectId?.name || 'Unknown';
+
+        // Teacher can only delete their own assessments
+        if (req.user.role === 'teacher') {
+            if (assessment.teacherId.toString() !== req.user.id) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You can only delete your own score records.'
+                });
+            }
+
+            // Teachers cannot delete approved records
+            if (assessment.status === 'approved') {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Cannot delete approved records. Contact admin for deletion.'
+                });
+            }
+        }
+
+        // Admin can force delete approved records - soft delete
+        if (assessment.status === 'approved' && req.user.role === 'admin') {
+            assessment.isActive = false;
+            await assessment.save();
+            console.log(`[DELETE SCORE] Soft-deleted approved record for ${studentName}, subject: ${subjectName}`);
+            
+            return res.json({
+                success: true,
+                message: `Score record soft-deleted for ${studentName} (${subjectName}).`,
+                data: {
+                    id: assessmentId,
+                    studentName,
+                    subjectName,
+                    softDeleted: true
+                }
+            });
+        }
+
+        // Regular delete for non-approved records
+        await ContinuousAssessment.findByIdAndDelete(assessmentId);
+
+        console.log(`[DELETE SCORE] Permanently deleted record for ${studentName}, subject: ${subjectName}`);
+
+        res.json({
+            success: true,
+            message: `Score record deleted for ${studentName} (${subjectName}).`,
+            data: {
+                id: assessmentId,
+                studentName,
+                subjectName,
+                softDeleted: false
+            }
+        });
+
+    } catch (error) {
+        console.error('[DELETE SCORE] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// PATCH - Bulk update scores for multiple students
+// Endpoint: PATCH /api/students-classes-scores/bulk
+// Body: { 
+//   termId, sessionId, classId, subjectId,
+//   updates: [
+//     { studentId, testScore?, noteTakingScore?, assignmentScore?, examScore?, status? },
+//     ...
+//   ],
+//   approveAfterUpdate?: boolean
+// }
+// ─────────────────────────────────────────────────────────────
+app.patch('/api/students-classes-scores/bulk', authenticateToken, async (req, res) => {
+    try {
+        const { termId, sessionId, classId, subjectId, updates, approveAfterUpdate } = req.body;
+
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied.'
+            });
+        }
+
+        if (!termId || !sessionId || !subjectId || !updates || !Array.isArray(updates)) {
+            return res.status(400).json({
+                success: false,
+                message: 'termId, sessionId, subjectId, and updates array are required.'
+            });
+        }
+
+        if (updates.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'updates array cannot be empty.'
+            });
+        }
+
+        if (updates.length > 200) {
+            return res.status(400).json({
+                success: false,
+                message: 'Maximum 200 updates per request.'
+            });
+        }
+
+        // Teacher assignment check
+        if (req.user.role === 'teacher') {
+            const assignment = await TeacherAssignment.findOne({
+                teacher_id: req.user.id,
+                class_id: classId,
+                subject_id: subjectId,
+                isActive: true
+            });
+
+            if (!assignment) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied. You are not assigned to this class and subject.'
+                });
+            }
+        }
+
+        // Score validation helper
+        const validateScore = (score, max) => {
+            if (score === undefined || score === null) return null;
+            const num = Number(score);
+            if (isNaN(num) || num < 0 || num > max) return undefined;
+            return Math.round(num * 100) / 100;
+        };
+
+        const results = [];
+        const errors = [];
+        let created = 0;
+        let updated = 0;
+        let failed = 0;
+
+        for (let i = 0; i < updates.length; i++) {
+            const update = updates[i];
+
+            if (!update.studentId) {
+                errors.push({ index: i, message: 'studentId is required.' });
+                failed++;
+                continue;
+            }
+
+            if (!mongoose.Types.ObjectId.isValid(update.studentId)) {
+                errors.push({ index: i, studentId: update.studentId, message: 'Invalid studentId format.' });
+                failed++;
+                continue;
+            }
+
+            // Validate scores
+            const testScore = validateScore(update.testScore, 20);
+            const noteScore = validateScore(update.noteTakingScore, 10);
+            const assignScore = validateScore(update.assignmentScore, 10);
+            const examScore = validateScore(update.examScore, 60);
+
+            if (update.testScore !== undefined && testScore === undefined) {
+                errors.push({ index: i, studentId: update.studentId, message: 'testScore must be between 0 and 20.' });
+                failed++;
+                continue;
+            }
+            if (update.noteTakingScore !== undefined && noteScore === undefined) {
+                errors.push({ index: i, studentId: update.studentId, message: 'noteTakingScore must be between 0 and 10.' });
+                failed++;
+                continue;
+            }
+            if (update.assignmentScore !== undefined && assignScore === undefined) {
+                errors.push({ index: i, studentId: update.studentId, message: 'assignmentScore must be between 0 and 10.' });
+                failed++;
+                continue;
+            }
+            if (update.examScore !== undefined && examScore === undefined) {
+                errors.push({ index: i, studentId: update.studentId, message: 'examScore must be between 0 and 60.' });
+                failed++;
+                continue;
+            }
+
+            try {
+                const studentClassId = classId || (await Student.findById(update.studentId).select('classId')).classId;
+
+                if (!studentClassId) {
+                    errors.push({ index: i, studentId: update.studentId, message: 'Student not assigned to a class.' });
+                    failed++;
+                    continue;
+                }
+
+                const existing = await ContinuousAssessment.findOne({
+                    studentId: update.studentId,
+                    classId: studentClassId,
+                    subjectId,
+                    termId,
+                    sessionId
+                });
+
+                const finalTestScore = testScore !== null ? testScore : (existing?.testScore || 0);
+                const finalNoteScore = noteScore !== null ? noteScore : (existing?.noteTakingScore || 0);
+                const finalAssignScore = assignScore !== null ? assignScore : (existing?.assignmentScore || 0);
+                const finalExamScore = examScore !== null ? examScore : (existing?.examScore || 0);
+
+                const totalCA = finalTestScore + finalNoteScore + finalAssignScore;
+                const totalScore = totalCA + finalExamScore;
+                const { grade, remark } = await calculateGrade(totalScore);
+                const finalStatus = update.status || (existing?.status || 'draft');
+
+                if (existing) {
+                    // Teachers cannot update approved records
+                    if (req.user.role === 'teacher' && existing.status === 'approved') {
+                        errors.push({ index: i, studentId: update.studentId, message: 'Cannot update approved record.' });
+                        failed++;
+                        continue;
+                    }
+
+                    existing.testScore = finalTestScore;
+                    existing.noteTakingScore = finalNoteScore;
+                    existing.assignmentScore = finalAssignScore;
+                    existing.totalCA = totalCA;
+                    existing.examScore = finalExamScore;
+                    existing.totalScore = totalScore;
+                    existing.grade = grade;
+                    existing.remark = remark;
+                    existing.status = finalStatus;
+
+                    if ((approveAfterUpdate || finalStatus === 'approved') && req.user.role === 'admin') {
+                        existing.status = 'approved';
+                        existing.approvedBy = req.user.id;
+                        existing.approvedAt = new Date();
+                    }
+
+                    await existing.save();
+                    updated++;
+                    results.push({ studentId: update.studentId, action: 'updated', totalScore, grade });
+                } else {
+                    const newAssessment = new ContinuousAssessment({
+                        studentId: update.studentId,
+                        classId: studentClassId,
+                        subjectId,
+                        termId,
+                        sessionId,
+                        teacherId: req.user.id,
+                        testScore: finalTestScore,
+                        noteTakingScore: finalNoteScore,
+                        assignmentScore: finalAssignScore,
+                        totalCA,
+                        examScore: finalExamScore,
+                        totalScore,
+                        grade,
+                        remark,
+                        status: approveAfterUpdate && req.user.role === 'admin' ? 'approved' : finalStatus
+                    });
+
+                    if (approveAfterUpdate && req.user.role === 'admin') {
+                        newAssessment.approvedBy = req.user.id;
+                        newAssessment.approvedAt = new Date();
+                    }
+
+                    await newAssessment.save();
+                    created++;
+                    results.push({ studentId: update.studentId, action: 'created', totalScore, grade });
+                }
+
+            } catch (err) {
+                errors.push({ index: i, studentId: update.studentId, message: err.message });
+                failed++;
+            }
+        }
+
+        console.log(`[BULK UPDATE] Created: ${created}, Updated: ${updated}, Failed: ${failed}`);
+
+        res.json({
+            success: true,
+            message: `Bulk update completed. Created: ${created}, Updated: ${updated}, Failed: ${failed}.`,
+            data: {
+                summary: { created, updated, failed, total: updates.length },
+                results,
+                errors: errors.length > 0 ? errors : undefined
+            }
+        });
+
+    } catch (error) {
+        console.error('[BULK UPDATE] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// DELETE - Bulk delete score records
+// Endpoint: DELETE /api/students-classes-scores/bulk
+// Body: { assessmentIds: [...], force?: boolean }
+// ─────────────────────────────────────────────────────────────
+app.delete('/api/students-classes-scores/bulk', authenticateToken, async (req, res) => {
+    try {
+        const { assessmentIds, force } = req.body;
+
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied.'
+            });
+        }
+
+        if (!assessmentIds || !Array.isArray(assessmentIds) || assessmentIds.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'assessmentIds array is required and must not be empty.'
+            });
+        }
+
+        // Validate IDs
+        const validIds = assessmentIds.filter(id => mongoose.Types.ObjectId.isValid(id));
+
+        if (validIds.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'No valid assessment IDs provided.'
+            });
+        }
+
+        // Teachers can only delete their own non-approved records
+        let query = { _id: { $in: validIds }, isActive: true };
+
+        if (req.user.role === 'teacher') {
+            query.teacherId = req.user.id;
+            query.status = { $ne: 'approved' };
+        }
+
+        // Admin force delete can include approved records (soft delete)
+        let deleted = 0;
+        let softDeleted = 0;
+        let notFound = validIds.length;
+
+        if (force && req.user.role === 'admin') {
+            // Find approved records for soft delete
+            const approvedRecords = await ContinuousAssessment.find({
+                _id: { $in: validIds },
+                status: 'approved',
+                isActive: true
+            });
+
+            if (approvedRecords.length > 0) {
+                const approvedIds = approvedRecords.map(r => r._id);
+                const softDeleteResult = await ContinuousAssessment.updateMany(
+                    { _id: { $in: approvedIds } },
+                    { $set: { isActive: false } }
+                );
+                softDeleted = softDeleteResult.modifiedCount;
+            }
+        }
+
+        // Delete non-approved records permanently
+        const deleteResult = await ContinuousAssessment.deleteMany(query);
+        deleted = deleteResult.deletedCount;
+
+        notFound = validIds.length - deleted - softDeleted;
+
+        console.log(`[BULK DELETE] Deleted: ${deleted}, Soft-deleted: ${softDeleted}, Not found: ${notFound}`);
+
+        res.json({
+            success: true,
+            message: `Bulk delete completed.`,
+            data: {
+                summary: {
+                    requested: assessmentIds.length,
+                    validIds: validIds.length,
+                    deleted,
+                    softDeleted,
+                    notFound
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error('[BULK DELETE] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ─────────────────────────────────────────────────────────────
+// GET - Get student's score summary by class
+// Endpoint: GET /api/students-classes-scores/summary/:classId
+// Query: termId, sessionId, subjectId
+// ─────────────────────────────────────────────────────────────
+app.get('/api/students-classes-scores/summary/:classId', authenticateToken, async (req, res) => {
+    try {
+        const { classId } = req.params;
+        const { termId, sessionId, subjectId } = req.query;
+
+        if (!['admin', 'teacher'].includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied.'
+            });
+        }
+
+        if (!mongoose.Types.ObjectId.isValid(classId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid class ID format.'
+            });
+        }
+
+        // Resolve term/session
+        const resolved = await resolveTermAndSession(termId, sessionId);
+
+        // Build query
+        const query = {
+            classId: new mongoose.Types.ObjectId(classId),
+            isActive: true
+        };
+
+        if (resolved.termId) query.termId = resolved.termId;
+        if (resolved.sessionId) query.sessionId = resolved.sessionId;
+        if (subjectId) query.subjectId = subjectId;
+
+        // Get all assessments for the class
+        const assessments = await ContinuousAssessment.find(query)
+            .populate('studentId', 'firstName lastName admissionNumber')
+            .populate('subjectId', 'name code');
+
+        // Group by student
+        const studentSummaries = {};
+
+        assessments.forEach(a => {
+            const studentId = a.studentId?._id?.toString();
+            if (!studentId) return;
+
+            if (!studentSummaries[studentId]) {
+                studentSummaries[studentId] = {
+                    studentId: a.studentId._id,
+                    firstName: a.studentId?.firstName,
+                    lastName: a.studentId?.lastName,
+                    admissionNumber: a.studentId?.admissionNumber,
+                    subjects: [],
+                    totalScore: 0,
+                    subjectCount: 0,
+                    subjectsWithScores: 0
+                };
+            }
+
+            const summary = studentSummaries[studentId];
+            summary.subjects.push({
+                subjectId: a.subjectId?._id,
+                subjectName: a.subjectId?.name || 'Unknown',
+                subjectCode: a.subjectId?.code || '',
+                testScore: a.testScore || 0,
+                noteTakingScore: a.noteTakingScore || 0,
+                assignmentScore: a.assignmentScore || 0,
+                totalCA: a.totalCA || 0,
+                examScore: a.examScore || 0,
+                totalScore: a.totalScore || 0,
+                grade: a.grade || '',
+                status: a.status
+            });
+
+            if (a.totalScore > 0) {
+                summary.totalScore += a.totalScore;
+                summary.subjectCount++;
+                summary.subjectsWithScores++;
+            }
+        });
+
+        // Calculate averages and positions
+        const students = Object.values(studentSummaries).map(s => ({
+            ...s,
+            averageScore: s.subjectCount > 0 ? Math.round((s.totalScore / s.subjectCount) * 100) / 100 : 0
+        }));
+
+        // Sort by average for position
+        students.sort((a, b) => b.averageScore - a.averageScore);
+        students.forEach((student, index) => {
+            student.position = index + 1;
+        });
+
+        // Class statistics
+        const scoredStudents = students.filter(s => s.subjectCount > 0);
+        const classAverage = scoredStudents.length > 0
+            ? Math.round((scoredStudents.reduce((sum, s) => sum + s.averageScore, 0) / scoredStudents.length) * 100) / 100
+            : 0;
+
+        // Get class info
+        const classInfo = await Class.findById(classId).select('name level section');
+
+        res.json({
+            success: true,
+            data: {
+                class: classInfo ? {
+                    id: classInfo._id,
+                    name: classInfo.name,
+                    level: classInfo.level,
+                    section: classInfo.section,
+                    fullName: `${classInfo.name} ${classInfo.section || ''}`.trim()
+                } : null,
+                term: {
+                    id: resolved.termId,
+                    name: resolved.termName
+                },
+                session: {
+                    id: resolved.sessionId,
+                    name: resolved.sessionName
+                },
+                students,
+                classStatistics: {
+                    totalStudents: students.length,
+                    studentsWithScores: scoredStudents.length,
+                    studentsWithoutScores: students.length - scoredStudents.length,
+                    classAverage,
+                    highestAverage: scoredStudents.length > 0 ? scoredStudents[0].averageScore : 0,
+                    lowestAverage: scoredStudents.length > 0 ? scoredStudents[scoredStudents.length - 1].averageScore : 0
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error('[SCORE SUMMARY] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ===================================================================
+// *** END OF STUDENT CLASSES AND SCORES MANAGEMENT ***
+// ===================================================================
 
 // 1. Catch API 404s BEFORE express.static catches them
 app.use(['/student', '/public'], (req, res) => {
