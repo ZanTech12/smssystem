@@ -1766,9 +1766,34 @@ app.put('/teachers/:id', authenticateToken, async (req, res) => {
 
 app.delete('/teachers/:id', authenticateToken, async (req, res) => {
     try {
-        await Teacher.findByIdAndDelete(req.params.id);
-        res.json({ success: true, message: 'Teacher deleted successfully' });
+        const teacherId = req.params.id;
+
+        // Verify teacher exists
+        const teacher = await Teacher.findById(teacherId);
+        if (!teacher) {
+            return res.status(404).json({ success: false, message: 'Teacher not found' });
+        }
+
+        // 1. Delete all assigned subjects (TeacherAssignment records)
+        const assignmentDeleteResult = await TeacherAssignment.deleteMany({ 
+            teacher_id: teacherId 
+        });
+
+        // 2. CA entries are NOT deleted - they remain in the system
+        //    This preserves student scores even after teacher is removed
+
+        // 3. Delete the teacher document
+        await Teacher.findByIdAndDelete(teacherId);
+
+        console.log(`[DELETE TEACHER] Deleted teacher ${teacher.firstName} ${teacher.lastName}. Removed ${assignmentDeleteResult.deletedCount} subject assignment(s). CA entries preserved.`);
+
+        res.json({ 
+            success: true, 
+            message: 'Teacher deleted successfully. Their assigned subjects have been removed, but all CA entries remain intact.' 
+        });
+
     } catch (error) {
+        console.error('Error deleting teacher:', error);
         res.status(500).json({ success: false, message: error.message });
     }
 });
@@ -19837,10 +19862,777 @@ app.get('/class-teacher/broadsheet/:classId', authenticateToken, async (req, res
         });
     }
 });
+
+
 // ===================================================================
 // *** END OF CLASS TEACHER BROADSHEET ***
 // ===================================================================
+// ===================================================================
+// *** ADMIN BROADSHEET ROUTES ***
+// ===================================================================
 
+// GET - Get list of all classes with broadsheet data for dropdown
+// Endpoint: GET /admin/broadsheet/classes
+// Query: termId, sessionId
+app.get('/admin/broadsheet/classes', authenticateToken, async (req, res) => {
+    try {
+        // ========== 1. AUTHORIZATION ==========
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Admin role required.'
+            });
+        }
+
+        const { termId, sessionId } = req.query;
+
+        // ========== 2. RESOLVE TERM/SESSION ==========
+        const resolved = await resolveTermAndSession(termId, sessionId);
+
+        if (!resolved.termId || !resolved.sessionId) {
+            return res.status(400).json({
+                success: false,
+                message: 'No valid term or session found.'
+            });
+        }
+
+        // ========== 3. GET ALL ACTIVE CLASSES ==========
+        const classes = await Class.find({
+            isActive: true
+        })
+            .populate('subjects', 'name code')
+            .populate('teacherId', 'firstName lastName')
+            .sort({ level: 1, section: 1, name: 1 });
+
+        if (classes.length === 0) {
+            return res.json({
+                success: true,
+                data: [],
+                message: 'No classes found.'
+            });
+        }
+
+        const classIds = classes.map(c => c._id);
+
+        // ========== 4. GET COUNTS IN PARALLEL ==========
+        const [
+            studentCounts,
+            approvedAssessmentCounts,
+            commentCounts
+        ] = await Promise.all([
+            // Student count per class
+            Student.aggregate([
+                { $match: { classId: { $in: classIds }, isDeleted: { $ne: true } } },
+                { $group: { _id: '$classId', count: { $sum: 1 } } }
+            ]),
+
+            // Approved CA count per class
+            ContinuousAssessment.aggregate([
+                {
+                    $match: {
+                        classId: { $in: classIds },
+                        termId: resolved.termId,
+                        sessionId: resolved.sessionId,
+                        status: 'approved',
+                        isActive: true
+                    }
+                },
+                { $group: { _id: '$classId', count: { $sum: 1 } } }
+            ]),
+
+            // Class teacher comment count per class
+            ClassTeacherComment.aggregate([
+                {
+                    $match: {
+                        class_id: { $in: classIds },
+                        term: resolved.termName,
+                        session: resolved.sessionName,
+                        isActive: true
+                    }
+                },
+                { $group: { _id: '$class_id', count: { $sum: 1 } } }
+            ])
+        ]);
+
+        // Build lookup maps
+        const studentCountMap = {};
+        studentCounts.forEach(item => {
+            studentCountMap[item._id.toString()] = item.count;
+        });
+
+        const assessmentCountMap = {};
+        approvedAssessmentCounts.forEach(item => {
+            assessmentCountMap[item._id.toString()] = item.count;
+        });
+
+        const commentCountMap = {};
+        commentCounts.forEach(item => {
+            commentCountMap[item._id.toString()] = item.count;
+        });
+
+        // ========== 5. BUILD CLASS LIST ==========
+        const classList = classes.map(cls => {
+            const classId = cls._id.toString();
+            const studentCount = studentCountMap[classId] || 0;
+            const assessmentCount = assessmentCountMap[classId] || 0;
+            const commentCount = commentCountMap[classId] || 0;
+
+            return {
+                classId: cls._id,
+                className: `${cls.name} ${cls.section || ''}`.trim(),
+                classLevel: cls.level,
+                classSection: cls.section,
+                classSession: cls.session,
+                classTeacher: cls.teacherId
+                    ? `${cls.teacherId.firstName} ${cls.teacherId.lastName}`
+                    : 'Not Assigned',
+                subjectCount: (cls.subjects || []).length,
+                studentCount,
+                assessmentCount,
+                commentCount,
+                hasBroadsheetData: assessmentCount > 0,
+                hasComments: commentCount > 0,
+                completionPercentage: studentCount > 0
+                    ? Math.round((commentCount / studentCount) * 100)
+                    : 0
+            };
+        });
+
+        // ========== 6. RESPOND ==========
+        console.log(`[ADMIN BROADSHEET CLASSES] Found ${classList.length} classes for admin`);
+
+        res.json({
+            success: true,
+            data: classList,
+            meta: {
+                termId: resolved.termId,
+                termName: resolved.termName,
+                sessionId: resolved.sessionId,
+                sessionName: resolved.sessionName,
+                totalClasses: classList.length
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN BROADSHEET CLASSES] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// GET - Get detailed broadsheet for a specific class (Admin version)
+// Endpoint: GET /admin/broadsheet/:classId
+// Query: termId, sessionId, includeSubjectTeachers
+app.get('/admin/broadsheet/:classId', authenticateToken, async (req, res) => {
+    try {
+        // ========== 1. AUTHORIZATION ==========
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({
+                success: false,
+                message: 'Access denied. Admin role required.'
+            });
+        }
+
+        const { classId } = req.params;
+        const { termId, sessionId, includeSubjectTeachers } = req.query;
+
+        if (!mongoose.Types.ObjectId.isValid(classId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid class ID format.'
+            });
+        }
+
+        // ========== 2. GET CLASS INFO ==========
+        const classData = await Class.findById(classId)
+            .populate('teacherId', 'firstName lastName')
+            .populate('subjects', 'name code');
+
+        if (!classData) {
+            return res.status(404).json({
+                success: false,
+                message: 'Class not found.'
+            });
+        }
+
+        // ========== 3. RESOLVE TERM/SESSION ==========
+        const resolved = await resolveTermAndSession(termId, sessionId);
+
+        if (!resolved.termId || !resolved.sessionId) {
+            return res.status(400).json({
+                success: false,
+                message: 'No valid term or session found.'
+            });
+        }
+
+        // ========== 4. GET SUBJECTS ==========
+        const classSubjects = classData.subjects || [];
+        const populatedSubjects = await Subject.find({
+            _id: { $in: classSubjects }
+        }).select('name code classLevel').sort({ name: 1 });
+
+        if (populatedSubjects.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'No subjects assigned to this class.'
+            });
+        }
+
+        const subjectIds = populatedSubjects.map(s => s._id);
+
+        // ========== 5. GET STUDENTS ==========
+        const students = await Student.find({
+            classId: classId,
+            isDeleted: { $ne: true }
+        })
+            .select('firstName lastName admissionNumber gender')
+            .sort({ lastName: 1, firstName: 1 });
+
+        if (students.length === 0) {
+            return res.json({
+                success: true,
+                data: {
+                    classInfo: null,
+                    termInfo: null,
+                    sessionInfo: null,
+                    subjects: [],
+                    students: [],
+                    statistics: null
+                },
+                message: 'No students found in this class.'
+            });
+        }
+
+        const studentIds = students.map(s => s._id);
+
+        // ========== 6. GET ALL APPROVED ASSESSMENTS ==========
+        const assessments = await ContinuousAssessment.find({
+            studentId: { $in: studentIds },
+            classId: classId,
+            subjectId: { $in: subjectIds },
+            termId: resolved.termId,
+            sessionId: resolved.sessionId,
+            status: 'approved',
+            isActive: true
+        });
+
+        // Build assessment map
+        const assessmentMap = {};
+        assessments.forEach(a => {
+            const key = `${a.studentId.toString()}::${a.subjectId.toString()}`;
+            assessmentMap[key] = a;
+        });
+
+        // ========== 7. GET CLASS TEACHER COMMENTS ==========
+        const classTeacherComments = await ClassTeacherComment.find({
+            class_id: classId,
+            term: resolved.termName,
+            session: resolved.sessionName,
+            isActive: true
+        });
+
+        const commentMap = {};
+        classTeacherComments.forEach(c => {
+            commentMap[c.student_id.toString()] = c.comment;
+        });
+
+        // ========== 8. GET ATTENDANCE ==========
+        let schoolOpenDays = 0;
+        try {
+            const openDaysRecord = await SchoolOpenDays.findOne({
+                term_id: resolved.termId,
+                session_id: resolved.sessionId
+            });
+            if (openDaysRecord) {
+                schoolOpenDays = openDaysRecord.times_open || 0;
+            }
+        } catch (err) {
+            // Silent fail
+        }
+
+        const attendanceRecords = await Attendance.find({
+            class_id: classId,
+            term: resolved.termName,
+            session: resolved.sessionName,
+            isActive: true
+        });
+
+        const attendanceMap = {};
+        attendanceRecords.forEach(att => {
+            attendanceMap[att.student_id.toString()] = att.times_present || 0;
+        });
+
+        // ========== 9. GET TEACHER ASSIGNMENTS (Optional) ==========
+        let teacherAssignments = null;
+
+        if (includeSubjectTeachers === 'true') {
+            const assignments = await TeacherAssignment.find({
+                class_id: classId,
+                isActive: true
+            })
+                .populate('teacher_id', 'firstName lastName');
+
+            // Build a unique teacher list for this class
+            const teacherMap = {};
+            assignments.forEach(a => {
+                if (a.teacher_id) {
+                    const tid = a.teacher_id._id.toString();
+                    if (!teacherMap[tid]) {
+                        teacherMap[tid] = {
+                            teacherId: a.teacher_id._id,
+                            teacherName: `${a.teacher_id.firstName} ${a.teacher_id.lastName}`
+                        };
+                    }
+                }
+            });
+
+            teacherAssignments = Object.values(teacherMap);
+        }
+
+        // ========== 10. BUILD BROADSHEET DATA ==========
+        const broadsheetStudents = [];
+        let allTotals = [];
+        const gradeDistribution = { A: 0, B: 0, C: 0, D: 0, E: 0, F: 0 };
+
+        students.forEach(student => {
+            const scores = {};
+            let studentTotal = 0;
+            let subjectsWithScores = 0;
+
+            populatedSubjects.forEach(subject => {
+                const key = `${student._id.toString()}::${subject._id.toString()}`;
+                const assessment = assessmentMap[key];
+
+                if (assessment) {
+                    scores[subject._id.toString()] = {
+                        testScore: assessment.testScore || 0,
+                        noteTakingScore: assessment.noteTakingScore || 0,
+                        assignmentScore: assessment.assignmentScore || 0,
+                        totalCA: assessment.totalCA || 0,
+                        examScore: assessment.examScore || 0,
+                        totalScore: assessment.totalScore || 0,
+                        grade: assessment.grade || '',
+                        remark: assessment.remark || ''
+                    };
+
+                    studentTotal += assessment.totalScore;
+                    subjectsWithScores++;
+
+                    const gradeKey = (assessment.grade || '').toUpperCase();
+                    if (gradeDistribution.hasOwnProperty(gradeKey)) {
+                        gradeDistribution[gradeKey]++;
+                    }
+                } else {
+                    scores[subject._id.toString()] = null;
+                }
+            });
+
+            const averageScore = subjectsWithScores > 0
+                ? Math.round((studentTotal / subjectsWithScores) * 100) / 100
+                : 0;
+
+            const timesPresent = attendanceMap[student._id.toString()] || 0;
+            const attendancePercentage = schoolOpenDays > 0
+                ? Math.round((timesPresent / schoolOpenDays) * 100)
+                : 0;
+
+            const classTeacherComment = commentMap[student._id.toString()] || '';
+
+            broadsheetStudents.push({
+                studentId: student._id,
+                studentName: `${student.lastName} ${student.firstName}`,
+                firstName: student.firstName,
+                lastName: student.lastName,
+                admissionNumber: student.admissionNumber,
+                gender: student.gender,
+                scores: scores,
+                totalScore: studentTotal,
+                averageScore: averageScore,
+                subjectsWithScores: subjectsWithScores,
+                subjectsWithoutScores: populatedSubjects.length - subjectsWithScores,
+                totalSubjects: populatedSubjects.length,
+                attendance: {
+                    timesPresent,
+                    timesOpen: schoolOpenDays,
+                    percentage: attendancePercentage
+                },
+                classTeacherComment: classTeacherComment
+            });
+
+            if (subjectsWithScores > 0) {
+                allTotals.push(studentTotal);
+            }
+        });
+
+        // ========== 11. CALCULATE POSITIONS ==========
+        const sortedByTotal = [...broadsheetStudents]
+            .filter(s => s.subjectsWithScores > 0)
+            .sort((a, b) => b.totalScore - a.totalScore);
+
+        sortedByTotal.forEach((student, index) => {
+            if (index > 0 && student.totalScore === sortedByTotal[index - 1].totalScore) {
+                student.position = sortedByTotal[index - 1].position;
+            } else {
+                student.position = index + 1;
+            }
+        });
+
+        const positionMap = {};
+        sortedByTotal.forEach(student => {
+            positionMap[student.studentId.toString()] = student.position;
+        });
+
+        broadsheetStudents.forEach(student => {
+            student.position = positionMap[student.studentId.toString()] || null;
+        });
+
+        // ========== 12. CALCULATE STATISTICS ==========
+        const studentsWithScores = broadsheetStudents.filter(s => s.subjectsWithScores > 0);
+        const highestTotal = allTotals.length > 0 ? Math.max(...allTotals) : 0;
+        const lowestTotal = allTotals.length > 0 ? Math.min(...allTotals) : 0;
+        const classAverage = allTotals.length > 0
+            ? Math.round((allTotals.reduce((a, b) => a + b, 0) / allTotals.length) * 100) / 100
+            : 0;
+
+        const studentsWhoPassed = broadsheetStudents.filter(s => s.averageScore >= 50).length;
+        const passRate = studentsWithScores.length > 0
+            ? Math.round((studentsWhoPassed / studentsWithScores.length) * 100)
+            : 0;
+
+        // Subject statistics
+        const subjectStats = populatedSubjects.map(subject => {
+            const subjectAssessments = assessments.filter(a =>
+                a.subjectId && a.subjectId.toString() === subject._id.toString()
+            );
+
+            if (subjectAssessments.length === 0) {
+                return {
+                    subjectId: subject._id,
+                    subjectName: subject.name,
+                    subjectCode: subject.code,
+                    totalStudents: students.length,
+                    assessedStudents: 0,
+                    averageScore: 0,
+                    highestScore: 0,
+                    lowestScore: 0,
+                    passCount: 0,
+                    failCount: 0,
+                    passRate: 0,
+                    gradeDistribution: { A: 0, B: 0, C: 0, D: 0, E: 0, F: 0 }
+                };
+            }
+
+            const scores = subjectAssessments.map(a => a.totalScore || 0);
+            const passCount = subjectAssessments.filter(a => (a.totalScore || 0) >= 50).length;
+            const failCount = subjectAssessments.length - passCount;
+
+            const subjectGradeDist = { A: 0, B: 0, C: 0, D: 0, E: 0, F: 0 };
+            subjectAssessments.forEach(a => {
+                const grade = (a.grade || '').toUpperCase();
+                if (subjectGradeDist.hasOwnProperty(grade)) {
+                    subjectGradeDist[grade]++;
+                }
+            });
+
+            return {
+                subjectId: subject._id,
+                subjectName: subject.name,
+                subjectCode: subject.code,
+                totalStudents: students.length,
+                assessedStudents: subjectAssessments.length,
+                notAssessedStudents: students.length - subjectAssessments.length,
+                averageScore: scores.length > 0 ? Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 100) / 100 : 0,
+                highestScore: scores.length > 0 ? Math.max(...scores) : 0,
+                lowestScore: scores.length > 0 ? Math.min(...scores) : 0,
+                passCount,
+                failCount,
+                passRate: Math.round((passCount / subjectAssessments.length) * 100),
+                gradeDistribution: subjectGradeDist
+            };
+        });
+
+        // ========== 13. BUILD CLASS INFO ==========
+        const classInfo = {
+            classId: classData._id,
+            className: classData.name,
+            classLevel: classData.level,
+            classSection: classData.section,
+            classSession: classData.session,
+            classFullName: `${classData.name} ${classData.section || ''}`.trim(),
+            classTeacher: classData.teacherId ? {
+                id: classData.teacherId._id,
+                name: `${classData.teacherId.firstName} ${classData.teacherId.lastName}`,
+                email: classData.teacherId.email
+            } : null,
+            totalSubjects: populatedSubjects.length,
+            totalStudents: students.length
+        };
+
+        // ========== 14. BUILD RESPONSE ==========
+        console.log(`[ADMIN BROADSHEET] Class: ${classInfo.classFullName}, Students: ${students.length}, Assessments: ${assessments.length}, With Scores: ${studentsWithScores.length}`);
+
+        res.json({
+            success: true,
+            data: {
+                classInfo,
+                termInfo: {
+                    id: resolved.termId,
+                    name: resolved.termName,
+                    status: resolved.term ? resolved.term.status : null
+                },
+                sessionInfo: {
+                    id: resolved.sessionId,
+                    name: resolved.sessionName
+                },
+                subjects: populatedSubjects.map(s => ({
+                    subjectId: s._id,
+                    subjectName: s.name,
+                    subjectCode: s.code
+                })),
+                subjectStats,
+                students: broadsheetStudents,
+                attendance: {
+                    schoolOpenDays,
+                    totalPresent: attendanceRecords.reduce((sum, a) => sum + (a.times_present || 0), 0)
+                },
+                statistics: {
+                    totalStudents: students.length,
+                    assessedStudents: studentsWithScores.length,
+                    notAssessedStudents: students.length - studentsWithScores.length,
+                    highestTotal,
+                    lowestTotal,
+                    classAverage,
+                    passRate,
+                    totalSubjects: populatedSubjects.length,
+                    subjectsWithScores: subjectStats.filter(s => s.assessedStudents > 0).length,
+                    commentsCount: classTeacherComments.length,
+                    commentsPercentage: students.length > 0
+                        ? Math.round((classTeacherComments.length / students.length) * 100)
+                        : 0
+                },
+                gradeDistribution,
+                teacherAssignments: teacherAssignments
+            },
+            meta: {
+                generatedAt: new Date().toISOString()
+            }
+        });
+
+    } catch (error) {
+        console.error('[ADMIN BROADSHEET] Error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+});
+
+// ── Global Broadsheet Stats for Admin Dashboard ──
+app.get('/admin/broadsheet/global-stats', 
+    authenticateToken, 
+    (req, res, next) => {
+        if (req.user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Admin access only' });
+        }
+        next();
+    }, 
+    async (req, res) => {
+        try {
+            const { termId, sessionId } = req.query;
+
+            // Log the incoming query for debugging
+            console.log('[GLOBAL STATS] Query params:', { termId, sessionId });
+
+            // Get active term/session if not provided
+            let term = termId ? await Term.findById(termId) : await Term.findOne({ status: 'active', isActive: true });
+            let session = sessionId ? await Session.findById(sessionId) : await Session.findOne({ isActive: true });
+
+            if (!term || !session) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'No active term or session found. Please select term and session.',
+                });
+            }
+
+            console.log('[GLOBAL STATS] Using:', { 
+                termId: term._id, 
+                termName: term.name, 
+                sessionId: session._id, 
+                sessionName: session.name 
+            });
+
+            // Get all approved assessments for this term/session
+            const assessments = await ContinuousAssessment.find({
+                termId: term._id,
+                sessionId: session._id,
+                status: 'approved',
+                isActive: true,
+            });
+
+            console.log('[GLOBAL STATS] Found assessments:', assessments.length);
+
+            if (assessments.length === 0) {
+                // ✅ FIXED: Use isDeleted instead of status
+                const totalStudents = await Student.countDocuments({ 
+                    isDeleted: { $ne: true } 
+                });
+                
+                return res.json({
+                    success: true,
+                    data: {
+                        totalStudents,
+                        assessedStudents: 0,
+                        notAssessedStudents: totalStudents,
+                        passed: 0,
+                        failed: 0,
+                        averageScore: 0,
+                        passRate: 0,
+                        highestTotal: 0,
+                        lowestTotal: 0,
+                    },
+                    termInfo: { id: term._id, name: term.name },
+                    sessionInfo: { id: session._id, name: session.name },
+                });
+            }
+
+            // ✅ FIXED: Derive pass mark from grading system properly
+            let passMark = 50; // Default fallback
+            try {
+                const gradingSystem = await GradingSystem.findOne({ 
+                    isDefault: true, 
+                    isActive: true 
+                });
+                
+                if (gradingSystem && gradingSystem.grades && gradingSystem.grades.length > 0) {
+                    // Find the F grade - pass mark is the score above F's max
+                    const failGrade = gradingSystem.grades.find(g => 
+                        g.grade && g.grade.toUpperCase() === 'F'
+                    );
+                    
+                    if (failGrade) {
+                        passMark = failGrade.maxScore + 1;
+                        console.log('[GLOBAL STATS] Pass mark derived from grading:', passMark);
+                    }
+                    
+                    // Alternative: find the minimum passing grade
+                    const passingGrades = gradingSystem.grades.filter(g => 
+                        g.grade && g.grade.toUpperCase() !== 'F' && g.minScore !== undefined
+                    );
+                    if (passingGrades.length > 0) {
+                        passMark = Math.min(...passingGrades.map(g => g.minScore));
+                        console.log('[GLOBAL STATS] Pass mark (min of passing grades):', passMark);
+                    }
+                }
+            } catch (gradeErr) {
+                console.warn('[GLOBAL STATS] Could not determine pass mark from grading system:', gradeErr.message);
+            }
+
+            // Get unique student IDs from assessments
+            const studentIds = [...new Set(
+                assessments
+                    .map(a => a.studentId?.toString())
+                    .filter(id => id) // Filter out null/undefined
+            )];
+
+            // ✅ FIXED: Count active (not deleted) students
+            const totalStudents = await Student.countDocuments({ 
+                isDeleted: { $ne: true } 
+            });
+
+            // Group by student to calculate per-student average
+            const studentMap = new Map();
+
+            for (const assessment of assessments) {
+                const studentId = assessment.studentId?.toString();
+                if (!studentId) {
+                    console.warn('[GLOBAL STATS] Assessment without studentId:', assessment._id);
+                    continue;
+                }
+
+                if (!studentMap.has(studentId)) {
+                    studentMap.set(studentId, { 
+                        totalScore: 0, 
+                        subjectCount: 0,
+                        studentName: `${assessment.studentId?.firstName || ''} ${assessment.studentId?.lastName || ''}`.trim(),
+                    });
+                }
+
+                const entry = studentMap.get(studentId);
+                entry.totalScore += assessment.totalScore || 0;
+                entry.subjectCount += 1;
+            }
+
+            console.log('[GLOBAL STATS] Unique students with scores:', studentMap.size);
+
+            // Calculate per-student average and determine pass/fail
+            let passed = 0;
+            let failed = 0;
+            let totalAverage = 0;
+            let highestTotal = 0;
+            let lowestTotal = Infinity;
+
+            for (const [studentId, data] of studentMap) {
+                const avg = data.subjectCount > 0 ? data.totalScore / data.subjectCount : 0;
+                totalAverage += avg;
+
+                if (avg >= passMark) {
+                    passed++;
+                } else {
+                    failed++;
+                }
+
+                if (avg > highestTotal) highestTotal = avg;
+                if (avg < lowestTotal) lowestTotal = avg;
+            }
+
+            const totalAssessed = studentMap.size;
+            const averageScore = totalAssessed > 0 ? (totalAverage / totalAssessed).toFixed(1) : 0;
+            const passRate = totalAssessed > 0 ? ((passed / totalAssessed) * 100).toFixed(1) : 0;
+
+            if (lowestTotal === Infinity) lowestTotal = 0;
+
+            res.json({
+                success: true,
+                data: {
+                    totalStudents,
+                    assessedStudents: totalAssessed,
+                    notAssessedStudents: totalStudents - totalAssessed,
+                    passed,
+                    failed,
+                    averageScore: parseFloat(averageScore),
+                    passRate: parseFloat(passRate),
+                    highestTotal: Math.round(highestTotal),
+                    lowestTotal: Math.round(lowestTotal),
+                    // ✅ ADDED: Debug info to help troubleshoot
+                    _debug: {
+                        passMark,
+                        totalAssessmentsFound: assessments.length,
+                        uniqueStudentsInAssessments: studentMap.size,
+                        termId: term._id.toString(),
+                        sessionId: session._id.toString(),
+                    },
+                },
+                termInfo: { id: term._id, name: term.name },
+                sessionInfo: { id: session._id, name: session.name },
+            });
+
+        } catch (error) {
+            console.error('Error fetching global broadsheet stats:', error);
+            res.status(500).json({
+                success: false,
+                message: 'Failed to fetch global broadsheet statistics',
+                error: error.message,
+            });
+        }
+    }
+);
+// ===================================================================
+// *** PLACE THIS BEFORE THE ERROR HANDLER ***
+// ===================================================================
 
 
     // ===================================================================
